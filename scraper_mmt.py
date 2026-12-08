@@ -5,6 +5,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
 from datetime import datetime, timedelta, timezone
 import sqlite3
+import subprocess
 import random
 import time
 import traceback
@@ -14,7 +15,7 @@ import threading
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# --- HOTFIX FOR WinError 6 ---
+# --- HOTFIX FOR WinError 6 (including Chrome.__del__ unraisable exceptions) ---
 original_excepthook = threading.excepthook
 def suppress_winerror6_excepthook(args):
     if issubclass(args.exc_type, OSError) and getattr(args.exc_value, 'winerror', None) == 6:
@@ -30,7 +31,18 @@ def suppress_winerror6_sys_excepthook(exc_type, exc_value, exc_traceback):
     else:
         original_sys_excepthook(exc_type, exc_value, exc_traceback)
 sys.excepthook = suppress_winerror6_sys_excepthook
-# -----------------------------
+
+original_unraisablehook = sys.unraisablehook
+def suppress_winerror6_unraisablehook(unraisable):
+    if (
+        unraisable.exc_type is not None
+        and issubclass(unraisable.exc_type, OSError)
+        and getattr(unraisable.exc_value, 'winerror', None) == 6
+    ):
+        return
+    original_unraisablehook(unraisable)
+sys.unraisablehook = suppress_winerror6_unraisablehook
+# ------------------------------------------------------------------------------
 
 
 def ensure_raw_fares_table(conn):
@@ -95,6 +107,49 @@ def clear_browser_data(driver):
         print("🧹 CDP: Cleared poisoned browser session storage and Akamai cookies.", flush=True)
     except Exception:
         pass
+
+
+def force_close_mmt_driver(driver):
+    """Closes MMT's Chrome + chromedriver cleanly and force-kills only its PID tree if stuck."""
+    if not driver:
+        return
+
+    browser_pid = getattr(driver, "browser_pid", None)
+    service_pid = None
+    try:
+        if getattr(driver, "service", None) and getattr(driver.service, "process", None):
+            service_pid = driver.service.process.pid
+    except Exception:
+        pass
+
+    try:
+        clear_browser_data(driver)
+    except Exception:
+        pass
+
+    try:
+        driver.quit()
+    except Exception:
+        pass
+
+    # Give Chrome a brief moment to exit cleanly before force-killing only MMT's PID tree
+    time.sleep(1.5)
+
+    for pid in (browser_pid, service_pid):
+        if not pid:
+            continue
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            else:
+                os.kill(pid, 9)
+        except Exception:
+            pass
 
 
 def perform_ui_warmup(driver, wait, origin, dest, target_date):
@@ -508,11 +563,9 @@ def run_mmt_multi_scraper():
             traceback.print_exc()
         finally:
             if driver:
-                try:
-                    clear_browser_data(driver)
-                    driver.quit()
-                except Exception:
-                    pass
+                force_close_mmt_driver(driver)
+                driver = None
+                time.sleep(1.5)  # Let Windows release mmt_browser_profile file locks
 
             if not is_last_route:
                 safety_sleep = random.uniform(15.0, 25.0)
