@@ -131,7 +131,7 @@ def run_pipeline():
         "scraper_emt.py",
         "scraper_yatra.py",
         "scraper_airindia_new.py",
-        "scraper_spicejet.py",
+      # "scraper_spicejet.py",
         "scraper_akasa.py",
         "scraper_ct.py",
         "scraper_ixigo.py",
