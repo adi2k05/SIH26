@@ -3,7 +3,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import random
 import time
@@ -12,11 +12,13 @@ import sys
 import os
 import threading
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 # --- HOTFIX FOR WinError 6 ---
 original_excepthook = threading.excepthook
 def suppress_winerror6_excepthook(args):
     if issubclass(args.exc_type, OSError) and getattr(args.exc_value, 'winerror', None) == 6:
-        pass 
+        pass
     else:
         original_excepthook(args)
 threading.excepthook = suppress_winerror6_excepthook
@@ -30,13 +32,25 @@ def suppress_winerror6_sys_excepthook(exc_type, exc_value, exc_traceback):
 sys.excepthook = suppress_winerror6_sys_excepthook
 # -----------------------------
 
+
+def ensure_raw_fares_table(conn):
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS raw_fares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL,
+            taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
+        )
+    ''')
+
+
 def is_already_scraped(route, window, source):
     if os.environ.get("FORCE_RESCRAPE") == "1":
         return False
     if not os.path.exists('airfare_index.db'):
         return False
-        
-    with sqlite3.connect('airfare_index.db') as conn:
+
+    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
         c = conn.cursor()
         try:
             c.execute("""
@@ -48,6 +62,7 @@ def is_already_scraped(route, window, source):
         except sqlite3.OperationalError:
             return False
 
+
 def dismiss_overlays(driver):
     try:
         driver.execute_script("""
@@ -55,17 +70,19 @@ def dismiss_overlays(driver):
             modals.forEach(m => m.remove());
             document.body.style.overflow = 'auto';
         """)
-    except:
+    except Exception:
         pass
+
 
 def check_for_block(driver):
     try:
         body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
         if "network problem" in body_text or "unable to connect to our systems" in body_text:
             return True
-    except:
+    except Exception:
         pass
     return False
+
 
 def clear_browser_data(driver):
     try:
@@ -75,19 +92,20 @@ def clear_browser_data(driver):
             "origin": "https://www.makemytrip.com",
             "storageTypes": "all"
         })
-        print("🧹 CDP: Cleared poisoned browser session storage and Akamai cookies.")
-    except Exception as e:
+        print("🧹 CDP: Cleared poisoned browser session storage and Akamai cookies.", flush=True)
+    except Exception:
         pass
 
+
 def perform_ui_warmup(driver, wait, origin, dest, target_date):
-    print("Performing UI Warmup (Bypassing Network Block)...")
+    print("Performing UI Warmup (Bypassing Network Block)...", flush=True)
     driver.get("https://www.makemytrip.com/")
     time.sleep(3)
-    
+
     if check_for_block(driver):
         raise Exception("WAF Block (Network Problem) triggered on homepage warmup.")
-    
-    print("Checking for initial dynamic promo modal (up to 7s)...")
+
+    print("Checking for initial dynamic promo modal (up to 7s)...", flush=True)
     modal_start = time.time()
     while time.time() - modal_start < 7.0:
         try:
@@ -95,44 +113,44 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
             if close_btn.is_displayed():
                 try:
                     close_btn.click()
-                except:
+                except Exception:
                     driver.execute_script("arguments[0].click();", close_btn)
-                print("✅ Modal closed.")
+                print("✅ Modal closed.", flush=True)
                 break
-        except:
+        except Exception:
             pass
         time.sleep(0.5)
-        
+
     dismiss_overlays(driver)
     time.sleep(1)
 
-    print("Selecting departure city...")
+    print("Selecting departure city...", flush=True)
     from_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="fromCity"]')))
     ActionChains(driver).move_to_element(from_label).click().perform()
     time.sleep(1.5)
-    
+
     from_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'input.react-autosuggest__input')))
     from_input.send_keys(origin)
-    time.sleep(2.5) 
-    
+    time.sleep(2.5)
+
     if not driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if(opt) { opt.click(); return true; } return false;"):
         raise Exception(f"No suggestions loaded for origin {origin}")
     time.sleep(1.5)
 
-    print("Selecting destination city...")
+    print("Selecting destination city...", flush=True)
     try:
         to_input = driver.find_element(By.CSS_SELECTOR, 'input.react-autosuggest__input')
         if not to_input.is_displayed():
             raise Exception("Hidden")
-    except:
+    except Exception:
         to_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="toCity"]')))
         ActionChains(driver).move_to_element(to_label).click().perform()
         time.sleep(1.5)
         to_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'input.react-autosuggest__input')))
-    
+
     to_input.send_keys(dest)
     time.sleep(2.5)
-    
+
     if not driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if(opt) { opt.click(); return true; } return false;"):
         raise Exception(f"No suggestions loaded for destination {dest}")
     time.sleep(1.5)
@@ -141,9 +159,9 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
     target_month_full = target_date.strftime("%B")
     target_day_zero = f"{target_date.day:02d}"
     target_year = str(target_date.year)
-    
-    print(f"Selecting date: {target_month_short} {target_day_zero}, {target_year}...")
-    
+
+    print(f"Selecting date: {target_month_short} {target_day_zero}, {target_year}...", flush=True)
+
     js_click_date = f"""
         let cells = document.querySelectorAll('.DayPicker-Day');
         for (let c of cells) {{
@@ -190,23 +208,23 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
         let nextBtn = document.querySelector('span[aria-label="Next Month"], .DayPicker-NavButton--next'); 
         if (nextBtn) nextBtn.click();
     """
-    
+
     if not driver.execute_script(js_click_date):
         try:
             departure_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="departure"]')))
             ActionChains(driver).move_to_element(departure_label).click().perform()
             time.sleep(1.5)
-        except:
+        except Exception:
             pass
-        
+
         for _ in range(12):
             if driver.execute_script(js_click_date):
                 break
             driver.execute_script(js_navigate_calendar)
             time.sleep(0.8)
-            
+
     time.sleep(1.5)
-    print("Submitting search...")
+    print("Submitting search...", flush=True)
     search_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button.widgetSearchBtn, a.widgetSearchBtn, p[data-cy="submit"] button, p[data-cy="submit"] a')))
     ActionChains(driver).move_to_element(search_btn).click().perform()
 
@@ -230,8 +248,8 @@ def apply_stop_filter(driver, target_stop):
             });
         }
     """)
-    time.sleep(2.5) 
-    
+    time.sleep(2.5)
+
     driver.execute_script(f"""
         let pills = document.querySelectorAll('.filterPill');
         for (let pill of pills) {{
@@ -243,7 +261,8 @@ def apply_stop_filter(driver, target_stop):
             }}
         }}
     """)
-    time.sleep(4) 
+    time.sleep(4)
+
 
 def extract_flights_from_dom(driver, origin, dest):
     js_extract = f"""
@@ -303,17 +322,17 @@ def extract_flights_from_dom(driver, origin, dest):
         }});
         return results;
     """
-    
+
     extracted_dict = {}
     for scroll_attempt in range(25):
         current_flights = driver.execute_script(js_extract)
         for f in current_flights:
             uniq_key = f"{f['flight_number']}_{f['departure_time']}_{f['total_fare']}"
             extracted_dict[uniq_key] = f
-            
+
         driver.execute_script("window.scrollBy(0, 900);")
         time.sleep(1.2)
-        
+
         at_bottom = driver.execute_script("return Math.ceil(window.innerHeight + window.scrollY) >= document.body.scrollHeight;")
         if at_bottom:
             time.sleep(1.5)
@@ -322,7 +341,7 @@ def extract_flights_from_dom(driver, origin, dest):
                 uniq_key = f"{f['flight_number']}_{f['departure_time']}_{f['total_fare']}"
                 extracted_dict[uniq_key] = f
             break
-            
+
     return list(extracted_dict.values())
 # -----------------------------------------------------------------
 
@@ -330,59 +349,62 @@ def extract_flights_from_dom(driver, origin, dest):
 def run_mmt_multi_scraper():
     advance_windows = [1, 7, 15, 30, 45]
     top_20_routes = [
-        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL", 
-        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL", 
-        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI", 
-        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM", 
+        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL",
+        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL",
+        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI",
+        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM",
         "BLR-HYD", "HYD-BLR", "DEL-AMD", "AMD-DEL"
     ]
 
-    print("Launching MakeMyTrip Pipeline Scraper (Anti-WAF Persistent Profile Mode + Sequential Pill Extraction)...")
+    print("Launching MakeMyTrip Pipeline Scraper (Anti-WAF Persistent Profile Mode + Sequential Pill Extraction)...", flush=True)
     user_data_dir = os.path.join(os.getcwd(), "mmt_browser_profile")
 
     for route_idx, route in enumerate(top_20_routes):
         origin, dest = route.split("-")
-        
+        is_last_route = (route_idx == len(top_20_routes) - 1)
+
         all_done = all(is_already_scraped(route, w, "MakeMyTrip") for w in advance_windows)
         if all_done:
-            print(f"\n⏩ Route {route} completely skipped (already collected today). Moving immediately to next.")
+            print(f"\n⏩ Route {route} completely skipped (already collected today). Moving immediately to next.", flush=True)
             continue
 
-        print(f"\n==================================================")
-        print(f"🛫 STARTING ROUTE [{route_idx+1}/20]: {route}")
-        print(f"==================================================")
-        
+        print(f"\n==================================================", flush=True)
+        print(f"🛫 STARTING ROUTE [{route_idx+1}/20]: {route}", flush=True)
+        print(f"==================================================", flush=True)
+
         driver = None
         try:
             options = uc.ChromeOptions()
             options.add_argument("--disable-blink-features=AutomationControlled")
             options.add_argument("--start-maximized")
             options.add_argument(f"--user-data-dir={user_data_dir}")
-            
+
             options.add_argument("--disable-background-timer-throttling")
             options.add_argument("--disable-backgrounding-occluded-windows")
             options.add_argument("--disable-renderer-backgrounding")
-            
+
             driver = uc.Chrome(
                 options=options,
                 use_subprocess=True
             )
             wait = WebDriverWait(driver, 35)
-            
+
             session_warmed_up = False
             scraped_any_window = False
 
-            for window in advance_windows:
+            for win_idx, window in enumerate(advance_windows):
+                is_last_window = (win_idx == len(advance_windows) - 1)
+
                 if is_already_scraped(route, window, "MakeMyTrip"):
-                    print(f"⏩ MMT: {route} | T+{window} already collected today. Skipping.")
+                    print(f"⏩ MMT: {route} | T+{window} already collected today. Skipping.", flush=True)
                     continue
 
                 scraped_any_window = True
-                target_date = datetime.now() + timedelta(days=window)
+                target_date = datetime.now(IST) + timedelta(days=window)
                 url_date = target_date.strftime("%d/%m/%Y")
-                
-                print(f"\n--- MMT Scraping: {route} | T+{window} Days ({url_date}) ---")
-                
+
+                print(f"\n--- MMT Scraping: {route} | T+{window} Days ({url_date}) ---", flush=True)
+
                 success = False
                 for attempt in range(1, 3):
                     try:
@@ -393,117 +415,112 @@ def run_mmt_multi_scraper():
                             direct_url = f"https://www.makemytrip.com/flight/search?itinerary={origin}-{dest}-{url_date}&tripType=O&paxType=A-1_C-0_I-0&intl=false&cabinClass=E&lang=eng"
                             driver.get(direct_url)
                             time.sleep(4)
-                            
+
                         if check_for_block(driver):
                             raise Exception("WAF Block (Network Problem) triggered on search URL.")
-                            
+
                         dismiss_overlays(driver)
-                        
+
                         flights = []
                         # --- RAPID RELOAD MECHANISM ---
                         for refresh_count in range(1, 5):
-                            print(f"Waiting for flight cards to render (Try {refresh_count}/4)...")
+                            print(f"Waiting for flight cards to render (Try {refresh_count}/4)...", flush=True)
                             try:
                                 WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".listingCard, .listingCardWrap, div[class*='listingCard']")))
                                 time.sleep(2)
-        
+
                                 # --- NEW SEQUENTIAL FILTER EXTRACTION ---
-                                print("🔄 Phase 1: Extracting Non-Stop flights via pills...")
+                                print("🔄 Phase 1: Extracting Non-Stop flights via pills...", flush=True)
                                 apply_stop_filter(driver, 'Non Stop')
                                 non_stop_flights = extract_flights_from_dom(driver, origin, dest)
                                 flights.extend(non_stop_flights)
-                                
+
                                 driver.execute_script("window.scrollTo(0, 0);")
                                 time.sleep(1)
-                                
-                                print("🔄 Phase 2: Extracting 1-Stop flights via pills...")
+
+                                print("🔄 Phase 2: Extracting 1-Stop flights via pills...", flush=True)
                                 apply_stop_filter(driver, '1 Stop')
                                 one_stop_flights = extract_flights_from_dom(driver, origin, dest)
                                 flights.extend(one_stop_flights)
                                 # ----------------------------------------
 
                                 if flights:
-                                    break # Extraction successful, exit rapid reload loop
+                                    break
                                 else:
-                                    print("⚠️ Zero flights parsed on this render. Triggering rapid reload...")
+                                    print("⚠️ Zero flights parsed on this render. Triggering rapid reload...", flush=True)
                                     driver.refresh()
                                     time.sleep(5)
                                     dismiss_overlays(driver)
-                            except Exception as inner_e:
-                                print(f"⚠️ Page timeout or extraction failure. Triggering rapid reload...")
+                            except Exception:
+                                print("⚠️ Page timeout or extraction failure. Triggering rapid reload...", flush=True)
                                 driver.refresh()
                                 time.sleep(5)
                                 dismiss_overlays(driver)
-                                
+
                         if not flights:
                             raise Exception("Zero valid flights extracted after 4 rapid reloads.")
-                            
+
                         # Save successful flights to DB
                         db_records = []
                         for f in flights:
                             base_fare = round(f['total_fare'] * 0.85, 2)
                             taxes = round(f['total_fare'] * 0.15, 2)
                             db_records.append((
-                                f['airline'], route, window, base_fare, taxes, 
+                                f['airline'], route, window, base_fare, taxes,
                                 f['total_fare'], "MakeMyTrip", f['departure_time'], f['flight_number']
                             ))
-                            
-                        with sqlite3.connect('airfare_index.db') as conn:
-                            conn.execute('''
-                                CREATE TABLE IF NOT EXISTS raw_fares (
-                                    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                    airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL, 
-                                    taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
-                                )
-                            ''')
+
+                        with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+                            ensure_raw_fares_table(conn)
                             conn.executemany('''
-                                INSERT INTO raw_fares (airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+                                VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ''', db_records)
                             conn.commit()
-                            
-                        print(f"✅ Saved {len(flights)} verified flights (Attempt {attempt}).")
+
+                        print(f"✅ Saved {len(flights)} verified flights (Attempt {attempt}).", flush=True)
                         success = True
                         break
-                            
+
                     except Exception as e:
-                        print(f"⚠️ Attempt {attempt} failed: {e}")
-                        session_warmed_up = False 
+                        print(f"⚠️ Attempt {attempt} failed: {e}", flush=True)
+                        session_warmed_up = False
                         if "Network Problem" in str(e) or "WAF Block" in str(e):
-                            print("🛡️ WAF Firewall Block detected! Engaging CDP purge...")
+                            print("🛡️ WAF Firewall Block detected! Engaging CDP purge...", flush=True)
                             clear_browser_data(driver)
                             time.sleep(2)
                             break
                         if attempt == 1:
                             time.sleep(5)
-                
-                if success:
+
+                if success and not is_last_window:
                     jitter = random.uniform(5.0, 9.0)
-                    print(f"⏳ Cooling down for {round(jitter, 1)}s...")
+                    print(f"⏳ Cooling down for {round(jitter, 1)}s...", flush=True)
                     time.sleep(jitter)
 
-            if scraped_any_window:
+            if scraped_any_window and not is_last_route:
                 route_jitter = random.uniform(12.0, 18.0)
-                print(f"\n⏳ Route complete. Cooling down for {round(route_jitter, 1)}s before next route...")
+                print(f"\n⏳ Route complete. Cooling down for {round(route_jitter, 1)}s before next route...", flush=True)
                 time.sleep(route_jitter)
 
         except Exception as e:
-            print(f"❌ Route Scrape failed. Exception: {e}")
+            print(f"❌ Route Scrape failed. Exception: {e}", flush=True)
             traceback.print_exc()
         finally:
             if driver:
                 try:
                     clear_browser_data(driver)
                     driver.quit()
-                except:
+                except Exception:
                     pass
-            
-            if route_idx < len(top_20_routes) - 1:
+
+            if not is_last_route:
                 safety_sleep = random.uniform(15.0, 25.0)
-                print(f"🛡️ Anti-Bot Safety Rest: Pausing for {round(safety_sleep, 1)}s before launching next route session...")
+                print(f"🛡️ Anti-Bot Safety Rest: Pausing for {round(safety_sleep, 1)}s before launching next route session...", flush=True)
                 time.sleep(safety_sleep)
 
-    print("\n🎉 MakeMyTrip Batch Scraping Complete!")
+    print("\n🎉 MakeMyTrip Batch Scraping Complete!", flush=True)
+
 
 if __name__ == "__main__":
     run_mmt_multi_scraper()

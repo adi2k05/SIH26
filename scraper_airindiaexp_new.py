@@ -1,13 +1,40 @@
 import sqlite3
 from patchright.sync_api import sync_playwright
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import time
 import os
 import re
 import random
 
+IST = timezone(timedelta(hours=5, minutes=30))
+WAF_RESET_THRESHOLD = 2          # 2 continuous 'Take a Break' -> full WAF browser reset
+COOLDOWN_SECONDS = 30 * 60       # 30 minutes straight if error persists after WAF reset
+MAX_COOLDOWNS_PER_RUN = 4
+
+
+class WafBlockException(Exception):
+    """Raised when Air India Express triggers 'Take a Break' WAF rate limit."""
+    pass
+
+
+def ensure_raw_fares_table(conn):
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS raw_fares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            airline TEXT, route TEXT, advance_window_days INTEGER,
+            base_fare REAL, taxes_fees REAL, total_fare REAL,
+            ota_source TEXT, departure_time TEXT, flight_no TEXT
+        )
+    ''')
+
+
 def is_already_scraped(route, window, source):
-    with sqlite3.connect('airfare_index.db') as conn:
+    if os.environ.get("FORCE_RESCRAPE") == "1":
+        return False
+    if not os.path.exists('airfare_index.db'):
+        return False
+    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
         c = conn.cursor()
         try:
             c.execute("""
@@ -19,6 +46,7 @@ def is_already_scraped(route, window, source):
         except sqlite3.OperationalError:
             return False
 
+
 def clear_browser_data(page):
     try:
         client = page.context.new_cdp_session(page)
@@ -26,8 +54,9 @@ def clear_browser_data(page):
         client.send('Network.clearBrowserCache')
         page.evaluate("window.localStorage.clear(); window.sessionStorage.clear();")
         print("🧹 CDP: Cleared poisoned browser session storage and Akamai cookies.", flush=True)
-    except Exception as e:
+    except Exception:
         pass
+
 
 def click_red_zone_while_loading(page, max_timeout=35.0):
     """
@@ -36,17 +65,15 @@ def click_red_zone_while_loading(page, max_timeout=35.0):
     """
     start_time = time.time()
     click_count = 0
-    
+
     viewport = page.viewport_size or {"width": 1920, "height": 1080}
     w, h = viewport["width"], viewport["height"]
-    
-    # Red scribble zone coordinates on the left margin
+
     x_min, x_max = int(w * 0.03), int(w * 0.16)
     y_min, y_max = int(h * 0.20), int(h * 0.80)
 
     print(f"🖱️ [Red-Zone Clicker] Started! Zone bounds: X[{x_min}..{x_max}], Y[{y_min}..{y_max}] (Viewport: {w}x{h})", flush=True)
 
-    # Initial position in red zone
     curr_x = random.randint(x_min, x_max)
     curr_y = random.randint(y_min, y_max)
     try:
@@ -60,31 +87,26 @@ def click_red_zone_while_loading(page, max_timeout=35.0):
         except Exception:
             txt = ""
 
-        # 1. Real flight data loaded
         if "Flight Details" in txt or "Departing Flights" in txt:
             elapsed = time.time() - start_time
             print(f"🎉 Flights rendered! (Delivered {click_count} clicks in red zone in {elapsed:.2f}s)", flush=True)
             return "SUCCESS"
 
-        # 2. Officially no flights
         if "We couldn't find any flights" in txt or "No flights scheduled" in txt:
             elapsed = time.time() - start_time
             print(f"ℹ️ 'No flights' detected after {click_count} clicks in {elapsed:.2f}s.", flush=True)
             return "NO_FLIGHTS"
 
-        # 3. WAF Take a Break screen
         if "Take a Break" in txt or "Search after some time" in txt:
             elapsed = time.time() - start_time
             print(f"🛡️ WAF 'Take a Break' detected on page after {click_count} clicks in {elapsed:.2f}s!", flush=True)
             return "WAF_BLOCKED"
 
-        # Natural human drift: smooth movement between nearby points in the red zone
         drift_x = random.randint(-25, 25)
         drift_y = random.randint(-45, 45)
         target_x = max(x_min, min(x_max, curr_x + drift_x))
         target_y = max(y_min, min(y_max, curr_y + drift_y))
 
-        # Interpolate mouse movement to generate authentic mousemove telemetry
         steps = random.randint(3, 5)
         for s in range(1, steps + 1):
             ix = curr_x + (target_x - curr_x) * (s / steps)
@@ -97,7 +119,6 @@ def click_red_zone_while_loading(page, max_timeout=35.0):
 
         curr_x, curr_y = int(target_x), int(target_y)
 
-        # Human click with natural hold duration
         hold_duration = random.uniform(0.05, 0.09)
         delay_duration = random.uniform(0.16, 0.28)
 
@@ -109,61 +130,62 @@ def click_red_zone_while_loading(page, max_timeout=35.0):
         except Exception:
             pass
 
-        # Terminal output for EVERY click with coordinates and timing
         elapsed_now = time.time() - start_time
         hold_ms = int(hold_duration * 1000)
         delay_ms = int(delay_duration * 1000)
         print(f"  🖱️ [Click #{click_count:02d} | +{elapsed_now:.2f}s] Coords: ({curr_x}, {curr_y}) | Hold: {hold_ms}ms | Next Delay: {delay_ms}ms | State: SKELETAL_LOADING", flush=True)
 
-        # Human tapping cadence between clicks
         time.sleep(delay_duration)
 
     print(f"⚠️ [Red-Zone Clicker] Timed out after {max_timeout}s.", flush=True)
     return "TIMEOUT"
 
+
 def extract_flights(page, origin, dest):
     results = []
     seen_flight_numbers = set()
-    
+
     page.wait_for_timeout(1000)
     text = page.evaluate("() => document.body.innerText")
-    
+
     if "Nearby Airports" in text:
         text = text.split("Nearby Airports")[0]
-        
+
     lines = [l.strip() for l in text.split('\n') if l.strip()]
-    
+
     for i, line in enumerate(lines):
         if "Flight Details" in line:
-            flight_num_line = lines[i-1]
+            if i == 0:
+                continue
+            flight_num_line = lines[i - 1]
             if not re.match(r'^(IX|I5|AI)\s?\d{2,5}', flight_num_line):
                 continue
-                
+
             flight_number = flight_num_line.replace(" ", "-")
             if flight_number in seen_flight_numbers:
                 continue
-                
-            times = [lines[j] for j in range(max(0, i-8), i) if re.match(r'^\d{2}:\d{2}$', lines[j])]
+
+            times = [lines[j] for j in range(max(0, i - 8), i) if re.match(r'^\d{2}:\d{2}$', lines[j])]
             if not times:
                 continue
             dep_time = times[0]
-            
+
             price_line = None
-            for j in range(i+1, min(i+6, len(lines))):
-                if '₹' in lines[j] or 'INR' in lines[j] or re.match(r'^[\d,]+$', lines[j].replace('₹','').strip()):
+            for j in range(i + 1, min(i + 6, len(lines))):
+                if '₹' in lines[j] or 'INR' in lines[j] or re.match(r'^[\d,]+$', lines[j].replace('₹', '').strip()):
                     price_line = lines[j]
                     break
-                    
+
             if not price_line:
                 continue
-                
+
             try:
                 total_fare = float(re.sub(r'[^\d.]', '', price_line))
                 if not (1500 < total_fare < 75000):
                     continue
-            except:
+            except Exception:
                 continue
-                
+
             seen_flight_numbers.add(flight_number)
             results.append({
                 "airline": "Air India Express",
@@ -175,120 +197,210 @@ def extract_flights(page, origin, dest):
                 "ota_source": "Air India Express Direct",
                 "departure_time": dep_time
             })
-            
+
     return results
+
+
+def sleep_30_min_circuit_breaker(reason: str):
+    resume_ist = (datetime.now(IST) + timedelta(seconds=COOLDOWN_SECONDS)).strftime("%H:%M:%S IST")
+    print("\n" + "=" * 65, flush=True)
+    print(f"🛑 [AIR INDIA EXPRESS CIRCUIT BREAKER] {reason}", flush=True)
+    print(f"💤 Browser closed. Resting 30 minutes straight until {resume_ist}...", flush=True)
+    print("=" * 65 + "\n", flush=True)
+    time.sleep(COOLDOWN_SECONDS)
+    print("⏰ [AIR INDIA EXPRESS CIRCUIT BREAKER] 30-minute rest complete! Relaunching fresh browser...", flush=True)
+
 
 def run_airindia_express_scraper():
     advance_windows = [1, 7, 15, 30, 45]
     top_20_routes = [
-        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL", 
-        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL", 
-        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI", 
-        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM", 
+        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL",
+        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL",
+        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI",
+        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM",
         "BLR-HYD", "HYD-BLR", "DEL-AMD", "AMD-DEL"
     ]
 
-    print("Launching Native Air India Express (Direct URL + Live Click Telemetry)...", flush=True)
+    print("Launching Native Air India Express (Direct URL + Live Click Telemetry + 30-Min Circuit Breaker)...", flush=True)
+
+    consecutive_waf_blocks = 0
+    waf_defense_attempted = False
+    cooldowns_used = 0
+    abort_run = False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
-        
-        for route in top_20_routes:
-            origin, dest = route.split("-")
 
-            for window in advance_windows:
+        for route_idx, route in enumerate(top_20_routes):
+            if abort_run:
+                break
+            origin, dest = route.split("-")
+            is_last_route = (route_idx == len(top_20_routes) - 1)
+
+            for win_idx, window in enumerate(advance_windows):
+                if abort_run:
+                    break
+                is_last_slot = is_last_route and (win_idx == len(advance_windows) - 1)
+
                 if is_already_scraped(route, window, "Air India Express Direct"):
                     print(f"Skipping Air India Express: {route} | T+{window} already collected today.", flush=True)
                     continue
 
-                future_date_obj = datetime.now() + timedelta(days=window)
+                future_date_obj = datetime.now(IST) + timedelta(days=window)
                 target_iso = future_date_obj.strftime("%Y-%m-%d")
 
                 print(f"\n--- Air India Express Scraping: {route} | T+{window} Days ({target_iso}) ---", flush=True)
 
-                for attempt in range(1, 3):
-                    context = browser.new_context(viewport={"width": 1920, "height": 1080})
-                    page = context.new_page()
+                slot_done = False
+                while not slot_done and not abort_run:
+                    for attempt in range(1, 3):
+                        context = browser.new_context(viewport={"width": 1920, "height": 1080})
+                        page = context.new_page()
 
-                    try:
-                        # Step 1: Prime cookies on homepage
-                        page.goto("https://www.airindiaexpress.com/", wait_until="domcontentloaded", timeout=60000)
-                        page.wait_for_timeout(2500)
-                        
-                        # Step 2: Direct URL Injection (wait_until="commit" so clicks start immediately as skeleton paints)
-                        search_url = f"https://www.airindiaexpress.com/flight-availability?/{origin}/{dest}/{target_iso}/N/1/0/0/0/0/0/0/O/N/INR/ST/0"
-                        print(f"🔗 Navigating directly to search URL...", flush=True)
-                        page.goto(search_url, wait_until="commit", timeout=60000)
-                        
-                        # Step 3: CONTINUOUS RED-ZONE CLICKING WHILE SKELETON LOADS
-                        result_state = click_red_zone_while_loading(page, max_timeout=35.0)
-                        page.wait_for_timeout(800)
-                        text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                        try:
+                            # Step 1: Prime cookies on homepage
+                            page.goto("https://www.airindiaexpress.com/", wait_until="domcontentloaded", timeout=60000)
+                            page.wait_for_timeout(2500)
 
-                        # Step 4: INSTANT WAF DETECTION & COOL DOWN (Avoid spamming rapid reloads)
-                        if result_state == "WAF_BLOCKED" or "Take a Break" in text or "Search after some time" in text:
-                            print("🛡️ WAF Rate Limit detected ('Take a Break')! Purging CDP and resting 16s to reset Akamai velocity...", flush=True)
-                            clear_browser_data(page)
-                            time.sleep(16)  # Let Akamai sliding-window burst counter expire
-                            
-                            # Single clean reload with active red-zone clicks
-                            print("🔄 Reloading search after cooldown with active red clicks...", flush=True)
-                            page.reload(wait_until="commit")
-                            reload_state = click_red_zone_while_loading(page, max_timeout=25.0)
+                            # Step 2: Direct URL Injection
+                            search_url = f"https://www.airindiaexpress.com/flight-availability?/{origin}/{dest}/{target_iso}/N/1/0/0/0/0/0/0/O/N/INR/ST/0"
+                            print("🔗 Navigating directly to search URL...", flush=True)
+                            page.goto(search_url, wait_until="commit", timeout=60000)
+
+                            # Step 3: Continuous Red-Zone Clicking while skeleton loads
+                            result_state = click_red_zone_while_loading(page, max_timeout=35.0)
                             page.wait_for_timeout(800)
                             text = page.evaluate("() => document.body ? document.body.innerText : ''")
-                            if reload_state != "SUCCESS" and ("Take a Break" in text or "Search after some time" in text):
-                                raise Exception("WAF Rate Limit Block")
 
-                        if "We couldn't find any flights" in text:
-                            print(f"Info: Air India Express does not operate flights on {route} for T+{window}.", flush=True)
-                            with sqlite3.connect('airfare_index.db') as conn:
-                                conn.execute('''
-                                    INSERT INTO raw_fares (airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                    VALUES (?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
-                                ''', ("Air India Express", route, window, "Air India Express Direct"))
-                                conn.commit()
-                            context.close()
-                            break
+                            # Step 4: Instant WAF detection & cooldown
+                            if result_state == "WAF_BLOCKED" or "Take a Break" in text or "Search after some time" in text:
+                                print("🛡️ WAF Rate Limit detected ('Take a Break')! Purging CDP and resting 16s...", flush=True)
+                                clear_browser_data(page)
+                                time.sleep(16)
 
-                        # Step 5: Extract
-                        flights = extract_flights(page, origin, dest)
+                                print("🔄 Reloading search after cooldown with active red clicks...", flush=True)
+                                page.reload(wait_until="commit")
+                                reload_state = click_red_zone_while_loading(page, max_timeout=25.0)
+                                page.wait_for_timeout(800)
+                                text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                                if reload_state != "SUCCESS" and ("Take a Break" in text or "Search after some time" in text):
+                                    raise WafBlockException("WAF Rate Limit Block ('Take a Break')")
 
-                        if flights:
-                            print(f"✅ Success: Air India Express {route} | T+{window} captured {len(flights)} flights (Attempt {attempt}).", flush=True)
-                            with sqlite3.connect('airfare_index.db') as conn:
-                                conn.execute('''
-                                    CREATE TABLE IF NOT EXISTS raw_fares (
-                                        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                        airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL, 
-                                        taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
-                                    )
-                                ''')
-                                for f in flights:
+                            if "We couldn't find any flights" in text:
+                                print(f"Info: Air India Express does not operate flights on {route} for T+{window}.", flush=True)
+                                with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+                                    ensure_raw_fares_table(conn)
                                     conn.execute('''
-                                        INSERT INTO raw_fares (airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    ''', (f['airline'], f['route'], window, f['base_fare'], f['taxes_fees'], f['total_fare'], f['ota_source'], f['departure_time'], f['flight_number']))
-                                conn.commit()
-                            context.close()
-                            break
-                        else:
-                            raise Exception("Zero valid flights parsed.")
+                                        INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+                                        VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
+                                    ''', ("Air India Express", route, window, "Air India Express Direct"))
+                                    conn.commit()
+                                consecutive_waf_blocks = 0
+                                waf_defense_attempted = False
+                                try:
+                                    context.close()
+                                except Exception:
+                                    pass
+                                slot_done = True
+                                break
 
-                    except Exception as e:
-                        print(f"⚠️ Warning: Air India Express {route} T+{window} Attempt {attempt} failed: {e}", flush=True)
-                        context.close()
-                        if "WAF Rate Limit Block" in str(e):
-                            time.sleep(14)
-                        elif attempt == 1:
-                            time.sleep(4)
+                            # Step 5: Extract
+                            flights = extract_flights(page, origin, dest)
 
-                # Step 6: Human inter-window pause (3.5s - 5.0s) so queries aren't fired with 0ms gap
-                print("⏳ Inter-window pause (4s)...", flush=True)
-                time.sleep(random.uniform(3.5, 5.0))
+                            if flights:
+                                print(f"✅ Success: Air India Express {route} | T+{window} captured {len(flights)} flights (Attempt {attempt}).", flush=True)
+                                with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+                                    ensure_raw_fares_table(conn)
+                                    conn.executemany('''
+                                        INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+                                        VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ''', [
+                                        (
+                                            f['airline'], f['route'], window,
+                                            f['base_fare'], f['taxes_fees'], f['total_fare'],
+                                            f['ota_source'], f['departure_time'], f['flight_number']
+                                        )
+                                        for f in flights
+                                    ])
+                                    conn.commit()
+                                consecutive_waf_blocks = 0
+                                waf_defense_attempted = False
+                                try:
+                                    context.close()
+                                except Exception:
+                                    pass
+                                slot_done = True
+                                break
+                            else:
+                                raise Exception("Zero valid flights parsed.")
 
-        browser.close()
+                        except WafBlockException as e:
+                            consecutive_waf_blocks += 1
+                            print(
+                                f"🛡️ WAF Block #{consecutive_waf_blocks} on {route} T+{window} "
+                                f"(Attempt {attempt}, waf_defense_attempted={waf_defense_attempted}): {e}",
+                                flush=True,
+                            )
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+
+                            if waf_defense_attempted:
+                                if cooldowns_used >= MAX_COOLDOWNS_PER_RUN:
+                                    print("❌ Max 30-min cooldowns reached for Air India Express today. Exiting cleanly.", flush=True)
+                                    abort_run = True
+                                    break
+
+                                try:
+                                    browser.close()
+                                except Exception:
+                                    pass
+
+                                cooldowns_used += 1
+                                sleep_30_min_circuit_breaker(
+                                    f"WAF block persisted even after full WAF browser reset (Cooldown {cooldowns_used}/{MAX_COOLDOWNS_PER_RUN})."
+                                )
+                                consecutive_waf_blocks = 0
+                                waf_defense_attempted = False
+                                browser = p.chromium.launch(headless=False)
+                                break
+
+                            elif consecutive_waf_blocks >= WAF_RESET_THRESHOLD:
+                                print("🛡️ 2 continuous WAF blocks! Executing full WAF defense (hard browser restart + 30s reset)...", flush=True)
+                                try:
+                                    browser.close()
+                                except Exception:
+                                    pass
+                                time.sleep(30)
+                                browser = p.chromium.launch(headless=False)
+                                waf_defense_attempted = True
+                                break
+
+                            else:
+                                time.sleep(14)
+
+                        except Exception as e:
+                            print(f"⚠️ Warning: Air India Express {route} T+{window} Attempt {attempt} failed: {e}", flush=True)
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                            if attempt == 1:
+                                time.sleep(4)
+                    else:
+                        slot_done = True
+
+                if not abort_run and not is_last_slot:
+                    print("⏳ Inter-window pause (4s)...", flush=True)
+                    time.sleep(random.uniform(3.5, 5.0))
+
+        try:
+            browser.close()
+        except Exception:
+            pass
         print("\n🎉 Air India Express Database Scraping Complete!", flush=True)
+
 
 if __name__ == "__main__":
     run_airindia_express_scraper()

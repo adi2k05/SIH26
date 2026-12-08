@@ -2,7 +2,8 @@ from fastapi import FastAPI, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+IST = timezone(timedelta(hours=5, minutes=30))
 import sqlite3
 import math
 import glob
@@ -665,7 +666,7 @@ def get_documentation():
             # Fetch how many records were inserted on this exact latest date
             today_records = query_db_scalar("SELECT COUNT(*) FROM raw_fares WHERE date(timestamp) = ?", (date_part,))
         else:
-            latest_date_str = datetime.now().strftime("%b %d, %Y")
+            latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
             today_records = 0
             
         total_str = f"{total_records:,}+" if total_records else "0"
@@ -673,7 +674,7 @@ def get_documentation():
         
     except Exception:
         # Fallback in case of database or parsing failure
-        latest_date_str = datetime.now().strftime("%b %d, %Y")
+        latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
         total_str = "2,573,655+"
         today_str = "59,668+"
         

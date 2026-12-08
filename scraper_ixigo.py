@@ -1,17 +1,31 @@
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import re
 import time
 import os
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ensure_raw_fares_table(conn):
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS raw_fares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL,
+            taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
+        )
+    ''')
+
 
 def is_already_scraped(route, window, source):
     if os.environ.get("FORCE_RESCRAPE") == "1":
         return False
     if not os.path.exists('airfare_index.db'):
         return False
-    with sqlite3.connect('airfare_index.db') as conn:
+    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
         c = conn.cursor()
         try:
             c.execute("""
@@ -23,52 +37,56 @@ def is_already_scraped(route, window, source):
         except sqlite3.OperationalError:
             return False
 
+
 def run_ixigo_scraper():
     advance_windows = [1, 7, 15, 30, 45]
     top_20_routes = [
-        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL", 
-        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL", 
-        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI", 
-        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM", 
+        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL",
+        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL",
+        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI",
+        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM",
         "BLR-HYD", "HYD-BLR", "DEL-AMD", "AMD-DEL"
     ]
-    
-    print("Launching Ixigo Scraper (All Flights & Strict Route Filters Mode)...")
+
+    print("Launching Ixigo Scraper (All Flights & Strict Route Filters Mode)...", flush=True)
 
     with Stealth().use_sync(sync_playwright()) as p:
         browser = p.chromium.launch(
-            headless=False, 
+            headless=False,
             args=["--disable-blink-features=AutomationControlled"]
         )
 
-        for route in top_20_routes:
+        for route_idx, route in enumerate(top_20_routes):
             origin, dest = route.split("-")
-            
-            for window in advance_windows:
+            is_last_route = (route_idx == len(top_20_routes) - 1)
+
+            for win_idx, window in enumerate(advance_windows):
+                is_last_slot = is_last_route and (win_idx == len(advance_windows) - 1)
+
                 if is_already_scraped(route, window, "Ixigo"):
-                    print(f"⏩ Ixigo: {route} | T+{window} already collected today. Skipping.")
+                    print(f"⏩ Ixigo: {route} | T+{window} already collected today. Skipping.", flush=True)
                     continue
 
-                future_date_obj = datetime.now() + timedelta(days=window)
+                future_date_obj = datetime.now(IST) + timedelta(days=window)
                 date_str = future_date_obj.strftime("%d%m%Y")
-                
+
                 # --- NATIVE URL WITHOUT NON-STOP FLAG ---
                 search_url = f"https://www.ixigo.com/search/result/flight?from={origin}&to={dest}&date={date_str}&adults=1&children=0&infants=0&class=e"
-                
-                print(f"\n--- Ixigo Scraping: {route} | T+{window} Days ({date_str}) ---")
-                
+
+                print(f"\n--- Ixigo Scraping: {route} | T+{window} Days ({date_str}) ---", flush=True)
+
                 for attempt in range(1, 3):
                     context = browser.new_context(
                         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         viewport={"width": 1920, "height": 1080}
                     )
-                    page = context.new_page() 
-                    
+                    page = context.new_page()
+
                     try:
                         page.goto(search_url, timeout=60000)
-                        page.wait_for_timeout(5000) 
-                        
-                        print("Waiting for results to render...")
+                        page.wait_for_timeout(5000)
+
+                        print("Waiting for results to render...", flush=True)
                         loaded = False
                         for _ in range(30):
                             body_text = page.locator("body").inner_text()
@@ -79,32 +97,29 @@ def run_ixigo_scraper():
                                 loaded = "EMPTY"
                                 break
                             page.wait_for_timeout(1000)
-                        
+
                         if not loaded:
                             raise Exception("Timeout waiting for flights to render.")
-                        
+
                         if loaded == "EMPTY":
-                            print(f"ℹ️ Ixigo officially returned no flights for T+{window}. Logging NULL.")
-                            with sqlite3.connect('airfare_index.db') as conn:
+                            print(f"ℹ️ Ixigo officially returned no flights for T+{window}. Logging NULL.", flush=True)
+                            with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+                                ensure_raw_fares_table(conn)
                                 conn.execute('''
-                                    CREATE TABLE IF NOT EXISTS raw_fares (
-                                        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                        airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL, 
-                                        taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
-                                    )
-                                ''')
-                                conn.execute('''
-                                    INSERT INTO raw_fares (airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                    VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, NULL)
+                                    INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+                                    VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL)
                                 ''', ("Unknown", route, window, "Ixigo", "TBD"))
                                 conn.commit()
-                            context.close()
-                            break 
-                        
-                        print("Scrolling to load all flights...")
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                            break
+
+                        print("Scrolling to load all flights...", flush=True)
                         seen_flights = set()
                         route_data = []
-                        
+
                         # --- UPDATED JAVASCRIPT EXTRACTOR ---
                         js_extractor = f"""
                         () => {{
@@ -188,73 +203,78 @@ def run_ixigo_scraper():
                             return results;
                         }}
                         """
-                        
+
                         scroll_attempts = 0
                         max_scrolls = 30
                         last_flight_count = 0
                         stagnant_scrolls = 0
-                        
+
                         while scroll_attempts < max_scrolls:
                             current_flights = page.evaluate(js_extractor)
-                            
+
                             for f in current_flights:
                                 uniq_key = f"{f['flight_number']}_{f['departure_time']}_{f['total_fare']}"
                                 if uniq_key not in seen_flights:
                                     seen_flights.add(uniq_key)
                                     base_fare = round(f['total_fare'] * 0.85, 2)
                                     taxes_fees = round(f['total_fare'] * 0.15, 2)
-                                    
+
                                     route_data.append((
-                                        f['airline'], route, window, 
+                                        f['airline'], route, window,
                                         base_fare, taxes_fees, f['total_fare'], "Ixigo", f['departure_time'], f['flight_number']
                                     ))
-                            
+
                             if len(seen_flights) == last_flight_count:
                                 stagnant_scrolls += 1
                                 if stagnant_scrolls >= 3:
-                                    break 
+                                    break
                             else:
                                 stagnant_scrolls = 0
-                                
+
                             last_flight_count = len(seen_flights)
-                            
+
                             page.mouse.move(960, 540)
                             page.mouse.wheel(0, 1500)
                             page.keyboard.press("PageDown")
                             page.wait_for_timeout(1200)
                             scroll_attempts += 1
-                        
+
                         if route_data:
-                            with sqlite3.connect('airfare_index.db') as conn:
-                                conn.execute('''
-                                    CREATE TABLE IF NOT EXISTS raw_fares (
-                                        id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                                        airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL, 
-                                        taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
-                                    )
-                                ''')
+                            with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+                                ensure_raw_fares_table(conn)
                                 conn.executemany('''
-                                    INSERT INTO raw_fares (airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+                                    VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 ''', route_data)
                                 conn.commit()
-                                
-                            print(f"✅ Saved {len(route_data)} verified unique records (Attempt {attempt}).")
-                            context.close()
-                            break 
+
+                            print(f"✅ Saved {len(route_data)} verified unique records (Attempt {attempt}).", flush=True)
+                            try:
+                                context.close()
+                            except Exception:
+                                pass
+                            break
                         else:
                             raise Exception("Zero valid flights extracted.")
-                                        
+
                     except Exception as e:
-                        print(f"⚠️ Ixigo Attempt {attempt} failed: {e}")
-                        context.close()
+                        print(f"⚠️ Ixigo Attempt {attempt} failed: {e}", flush=True)
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
                         if attempt == 1:
                             time.sleep(5)
-                    
-                time.sleep(3)
 
-        browser.close()
-        print("\n🎉 Ixigo Scraping Complete!")
+                if not is_last_slot:
+                    time.sleep(3)
+
+        try:
+            browser.close()
+        except Exception:
+            pass
+        print("\n🎉 Ixigo Scraping Complete!", flush=True)
+
 
 if __name__ == "__main__":
     run_ixigo_scraper()
