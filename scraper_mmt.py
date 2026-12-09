@@ -109,6 +109,26 @@ def clear_browser_data(driver):
         pass
 
 
+def kill_stale_mmt_chrome(profile_folder_name="mmt_browser_profile"):
+    """Kills ONLY Chrome processes locked onto mmt_browser_profile (safe for other parallel scrapers)."""
+    if os.name != "nt":
+        return
+    try:
+        ps_cmd = (
+            f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+            f"Where-Object {{ $_.CommandLine -like '*{profile_folder_name}*' }} | "
+            f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 def force_close_mmt_driver(driver):
     """Closes MMT's Chrome + chromedriver cleanly and force-kills only its PID tree if stuck."""
     if not driver:
@@ -150,6 +170,36 @@ def force_close_mmt_driver(driver):
                 os.kill(pid, 9)
         except Exception:
             pass
+
+
+def launch_mmt_driver(user_data_dir):
+    """Clears any stale MMT profile lock and launches a fresh uc.Chrome session."""
+    kill_stale_mmt_chrome(os.path.basename(user_data_dir))
+    time.sleep(1.0)
+
+    options = uc.ChromeOptions()
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--start-maximized")
+    options.add_argument(f"--user-data-dir={user_data_dir}")
+    options.add_argument("--disable-background-timer-throttling")
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-renderer-backgrounding")
+
+    driver = uc.Chrome(options=options, use_subprocess=True)
+    return driver, WebDriverWait(driver, 35)
+
+
+def is_dead_session_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    dead_markers = (
+        "invalid session id",
+        "no such window",
+        "chrome not reachable",
+        "disconnected",
+        "session deleted",
+        "target window already closed",
+    )
+    return any(m in msg for m in dead_markers)
 
 
 def perform_ui_warmup(driver, wait, origin, dest, target_date):
@@ -413,6 +463,7 @@ def run_mmt_multi_scraper():
 
     print("Launching MakeMyTrip Pipeline Scraper (Anti-WAF Persistent Profile Mode + Sequential Pill Extraction)...", flush=True)
     user_data_dir = os.path.join(os.getcwd(), "mmt_browser_profile")
+    profile_name = os.path.basename(user_data_dir)
 
     for route_idx, route in enumerate(top_20_routes):
         origin, dest = route.split("-")
@@ -429,20 +480,7 @@ def run_mmt_multi_scraper():
 
         driver = None
         try:
-            options = uc.ChromeOptions()
-            options.add_argument("--disable-blink-features=AutomationControlled")
-            options.add_argument("--start-maximized")
-            options.add_argument(f"--user-data-dir={user_data_dir}")
-
-            options.add_argument("--disable-background-timer-throttling")
-            options.add_argument("--disable-backgrounding-occluded-windows")
-            options.add_argument("--disable-renderer-backgrounding")
-
-            driver = uc.Chrome(
-                options=options,
-                use_subprocess=True
-            )
-            wait = WebDriverWait(driver, 35)
+            driver, wait = launch_mmt_driver(user_data_dir)
 
             session_warmed_up = False
             scraped_any_window = False
@@ -506,7 +544,9 @@ def run_mmt_multi_scraper():
                                     driver.refresh()
                                     time.sleep(5)
                                     dismiss_overlays(driver)
-                            except Exception:
+                            except Exception as inner_e:
+                                if is_dead_session_error(inner_e):
+                                    raise
                                 print("⚠️ Page timeout or extraction failure. Triggering rapid reload...", flush=True)
                                 driver.refresh()
                                 time.sleep(5)
@@ -538,8 +578,20 @@ def run_mmt_multi_scraper():
                         break
 
                     except Exception as e:
-                        print(f"⚠️ Attempt {attempt} failed: {e}", flush=True)
+                        short_err = str(e).splitlines()[0] if str(e) else repr(e)
+                        print(f"⚠️ Attempt {attempt} failed: {short_err}", flush=True)
                         session_warmed_up = False
+
+                        if is_dead_session_error(e):
+                            print("🔄 Dead Chrome session detected! Force-closing and relaunching fresh MMT browser...", flush=True)
+                            force_close_mmt_driver(driver)
+                            driver = None
+                            kill_stale_mmt_chrome(profile_name)
+                            if not (attempt == 2 and is_last_window):
+                                time.sleep(3)
+                                driver, wait = launch_mmt_driver(user_data_dir)
+                            continue
+
                         if "Network Problem" in str(e) or "WAF Block" in str(e):
                             print("🛡️ WAF Firewall Block detected! Engaging CDP purge...", flush=True)
                             clear_browser_data(driver)
@@ -559,13 +611,15 @@ def run_mmt_multi_scraper():
                 time.sleep(route_jitter)
 
         except Exception as e:
-            print(f"❌ Route Scrape failed. Exception: {e}", flush=True)
+            short_err = str(e).splitlines()[0] if str(e) else repr(e)
+            print(f"❌ Route Scrape failed. Exception: {short_err}", flush=True)
             traceback.print_exc()
         finally:
             if driver:
                 force_close_mmt_driver(driver)
                 driver = None
-                time.sleep(1.5)  # Let Windows release mmt_browser_profile file locks
+            kill_stale_mmt_chrome(profile_name)
+            time.sleep(1.5)  # Let Windows release mmt_browser_profile file locks
 
             if not is_last_route:
                 safety_sleep = random.uniform(15.0, 25.0)

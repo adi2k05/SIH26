@@ -8,13 +8,13 @@ from datetime import datetime, timedelta, timezone
 from patchright.sync_api import sync_playwright
 
 IST = timezone(timedelta(hours=5, minutes=30))
-FRONTEND_ERROR_THRESHOLD = 3          # 3 continuous frontend errors -> 30-min rest
+FRONTEND_ERROR_THRESHOLD = 3          # 3 continuous frontend/render errors -> 30-min rest
 COOLDOWN_SECONDS = 30 * 60            # 30 minutes straight
 MAX_COOLDOWNS_PER_RUN = 4             # Safety cap so it never loops infinitely
 
 
 class FrontendErrorException(Exception):
-    """Raised when Air India's 'Something Went Wrong' frontend error persists."""
+    """Raised when Air India shows 'Something Went Wrong' or silently hangs without rendering flights."""
     pass
 
 
@@ -120,6 +120,22 @@ def sleep_30_min_circuit_breaker(reason: str):
     print("⏰ [AIR INDIA CIRCUIT BREAKER] 30-minute rest complete! Relaunching fresh browser...", flush=True)
 
 
+def ensure_live_browser(p, browser, is_headless):
+    """Returns a healthy browser instance, relaunching if Chromium crashed or disconnected."""
+    try:
+        if browser is not None and browser.is_connected():
+            return browser
+    except Exception:
+        pass
+    try:
+        if browser is not None:
+            browser.close()
+    except Exception:
+        pass
+    print("🔄 [Air India] Browser disconnected/closed. Relaunching fresh browser...", flush=True)
+    return p.chromium.launch(headless=is_headless)
+
+
 def run_airindia_scraper():
     advance_windows = [1, 7, 15, 30, 45]
     top_20_routes = [
@@ -161,10 +177,12 @@ def run_airindia_scraper():
                 slot_done = False
                 while not slot_done and not abort_run:
                     for attempt in range(1, 3):
-                        context = browser.new_context(viewport={"width": 1920, "height": 1080})
-                        page = context.new_page()
-
+                        context = None
                         try:
+                            browser = ensure_live_browser(p, browser, is_headless)
+                            context = browser.new_context(viewport={"width": 1920, "height": 1080})
+                            page = context.new_page()
+
                             page.goto("https://www.airindia.com/", wait_until="domcontentloaded", timeout=600000)
                             page.wait_for_timeout(9000)
 
@@ -271,7 +289,7 @@ def run_airindia_scraper():
                                 break
 
                             if not flights_loaded:
-                                raise Exception("Flight list never rendered.")
+                                raise FrontendErrorException("Flight list never rendered (silent WAF hold or frontend hang).")
 
                             page.wait_for_timeout(1500)
                             flights = extract_flights(page, origin, dest)
@@ -307,14 +325,15 @@ def run_airindia_scraper():
                         except FrontendErrorException as e:
                             consecutive_frontend_errors += 1
                             print(
-                                f"⚠️ Frontend Error #{consecutive_frontend_errors}/{FRONTEND_ERROR_THRESHOLD} "
+                                f"⚠️ Frontend/Render Error #{consecutive_frontend_errors}/{FRONTEND_ERROR_THRESHOLD} "
                                 f"on {route} T+{window} (Attempt {attempt}): {e}",
                                 flush=True,
                             )
-                            try:
-                                context.close()
-                            except Exception:
-                                pass
+                            if context is not None:
+                                try:
+                                    context.close()
+                                except Exception:
+                                    pass
 
                             if consecutive_frontend_errors >= FRONTEND_ERROR_THRESHOLD:
                                 if cooldowns_used >= MAX_COOLDOWNS_PER_RUN:
@@ -326,10 +345,11 @@ def run_airindia_scraper():
                                     browser.close()
                                 except Exception:
                                     pass
+                                browser = None
 
                                 cooldowns_used += 1
                                 sleep_30_min_circuit_breaker(
-                                    f"{FRONTEND_ERROR_THRESHOLD} continuous frontend errors detected (Cooldown {cooldowns_used}/{MAX_COOLDOWNS_PER_RUN})."
+                                    f"{FRONTEND_ERROR_THRESHOLD} continuous frontend/render errors detected (Cooldown {cooldowns_used}/{MAX_COOLDOWNS_PER_RUN})."
                                 )
                                 consecutive_frontend_errors = 0
                                 browser = p.chromium.launch(headless=is_headless)
@@ -339,17 +359,21 @@ def run_airindia_scraper():
 
                         except Exception as e:
                             print(f"⚠️ Warning: Air India {route} T+{window} Attempt {attempt} failed: {e}", flush=True)
-                            try:
-                                context.close()
-                            except Exception:
-                                pass
+                            if context is not None:
+                                try:
+                                    context.close()
+                                except Exception:
+                                    pass
+                            # If the browser itself crashed/disconnected, relaunch before next attempt
+                            browser = ensure_live_browser(p, browser, is_headless)
                             if attempt == 1:
                                 time.sleep(8)
                     else:
                         slot_done = True
 
         try:
-            browser.close()
+            if browser is not None:
+                browser.close()
         except Exception:
             pass
         print("🎉 Air India Database Scraping Complete!", flush=True)
