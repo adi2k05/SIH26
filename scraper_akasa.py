@@ -20,6 +20,16 @@ def ensure_raw_fares_table(conn):
     ''')
 
 
+def log_null_akasa_slot(route, window):
+    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
+        ensure_raw_fares_table(conn)
+        conn.execute('''
+            INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
+            VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
+        ''', ("Akasa Air", route, window, "Akasa Direct"))
+        conn.commit()
+
+
 def is_already_scraped(route, window, source):
     if os.environ.get("FORCE_RESCRAPE") == "1":
         return False
@@ -36,6 +46,48 @@ def is_already_scraped(route, window, source):
             return c.fetchone()[0] > 0
         except sqlite3.OperationalError:
             return False
+
+
+def is_no_flights_page(page):
+    """Detects Akasa's 'No flights found / Try a different date' or sold-out state."""
+    try:
+        if page.locator(
+            'section[aria-label*="No flights found" i], '
+            'img[alt="no flights icon" i], '
+            'h3:has-text("No flights found")'
+        ).count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        lower_body = page.locator("body").inner_text().lower()
+        return any(
+            phrase in lower_body
+            for phrase in ("no flights found", "no flights", "try a different date", "sold out")
+        )
+    except Exception:
+        return False
+
+
+def matches_strict_route(raw_text, origin, dest):
+    """Checks scraped flight card text to ensure it strictly matches origin -> dest."""
+    if not raw_text:
+        return False
+    snippet = raw_text[:350]
+    upper_txt = snippet.upper()
+    lower_txt = snippet.lower()
+
+    # Discard alternate airports unless explicitly requested
+    alt_codes = {"NMI", "HDO", "GOX"} - {origin, dest}
+    for code in alt_codes:
+        if re.search(rf'\b{code}\b', upper_txt):
+            return False
+    if any(bad in lower_txt for bad in ("navi mumbai", "hindon", "ghaziabad")):
+        return False
+
+    orig_match = re.search(rf'\b{re.escape(origin)}\b', upper_txt)
+    dest_match = re.search(rf'\b{re.escape(dest)}\b', upper_txt)
+    return bool(orig_match and dest_match and orig_match.start() < dest_match.start())
 
 
 def run_akasa_scraper():
@@ -81,13 +133,7 @@ def run_akasa_scraper():
                 print(f"ℹ️ {route} is unsupported by Akasa (operates at GOX, not GOI). Logging NULL.", flush=True)
                 for window in advance_windows:
                     if not is_already_scraped(route, window, "Akasa Direct"):
-                        with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-                            ensure_raw_fares_table(conn)
-                            conn.execute('''
-                                INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
-                            ''', ("Akasa Air", route, window, "Akasa Direct"))
-                            conn.commit()
+                        log_null_akasa_slot(route, window)
                 continue
 
             for win_idx, window in enumerate(advance_windows):
@@ -215,20 +261,24 @@ def run_akasa_scraper():
                         flights_loaded = False
                         for _ in range(30):
                             try:
-                                body_text = page.locator("body").inner_text()
-                                if "no flights" in body_text.lower() or "sold out" in body_text.lower():
-                                    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-                                        ensure_raw_fares_table(conn)
-                                        conn.execute('''
-                                            INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                            VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)
-                                        ''', ("Akasa Air", route, window, "Akasa Direct"))
-                                        conn.commit()
+                                if is_no_flights_page(page):
+                                    log_null_akasa_slot(route, window)
                                     print(f"ℹ️ Akasa officially returned no flights for T+{window}. Logging NULL.", flush=True)
                                     flights_loaded = "EMPTY"
                                     break
 
-                                if body_text.count("₹") > 4 or body_text.count("Rs") > 4:
+                                # Wait for actual flight cards or QP flight numbers (ignores 7-day date strip ₹ prices)
+                                card_count = page.locator(
+                                    'div[id*="destinationsAccordion"], '
+                                    'div[data-testid*="destinationsAccordion"], '
+                                    'div[aria-label="flight card"]'
+                                ).count()
+                                if card_count > 0:
+                                    flights_loaded = True
+                                    break
+
+                                body_text = page.locator("body").inner_text()
+                                if re.search(r'\bQP\s*\d{3,4}\b', body_text, re.IGNORECASE):
                                     flights_loaded = True
                                     break
                             except Exception:
@@ -245,7 +295,14 @@ def run_akasa_scraper():
 
                         # --- EXTRACTION WITH 1-TIME RELOAD FALLBACK ---
                         final_flights = []
+                        confirmed_empty = False
                         for extract_retry in range(2):
+                            if is_no_flights_page(page):
+                                log_null_akasa_slot(route, window)
+                                print(f"ℹ️ Akasa officially returned no flights for T+{window}. Logging NULL.", flush=True)
+                                confirmed_empty = True
+                                break
+
                             valid_flights = page.evaluate("""() => {
                                 let records = [];
                                 let cards = Array.from(document.querySelectorAll('div[id*="destinationsAccordion"], div[data-testid*="destinationsAccordion"]'));
@@ -266,7 +323,8 @@ def run_akasa_scraper():
                                         records.push({
                                             flight_no: flightNo,
                                             departure_time: depTime,
-                                            fare: Math.min(...cleanPrices)
+                                            fare: Math.min(...cleanPrices),
+                                            raw_text: text
                                         });
                                     }
                                 });
@@ -292,11 +350,21 @@ def run_akasa_scraper():
                                         valid_flights.append({
                                             'flight_no': fl_no,
                                             'departure_time': dep_time,
-                                            'fare': min(valid_prices)
+                                            'fare': min(valid_prices),
+                                            'raw_text': block[:350]
                                         })
 
+                            # --- STRICT ROUTE CHECK BEFORE DEDUPLICATION & SAVING ---
+                            matched_flights = [
+                                r for r in valid_flights
+                                if matches_strict_route(r.get('raw_text', ''), origin, dest)
+                            ]
+                            discarded = len(valid_flights) - len(matched_flights)
+                            if discarded > 0:
+                                print(f"🧹 Discarded {discarded} off-route record(s) not matching {origin}->{dest}.", flush=True)
+
                             unique = {}
-                            for r in valid_flights:
+                            for r in matched_flights:
                                 key = f"{r['flight_no']}_{r['departure_time']}"
                                 if key not in unique or r['fare'] < unique[key]['fare']:
                                     unique[key] = r
@@ -309,6 +377,9 @@ def run_akasa_scraper():
                                 print("⚠️ Zero valid flights extracted. Reloading page once to retry...", flush=True)
                                 page.reload(wait_until="domcontentloaded", timeout=45000)
                                 page.wait_for_timeout(6000)
+
+                        if confirmed_empty:
+                            break
 
                         if final_flights:
                             with sqlite3.connect('airfare_index.db', timeout=30) as conn:
