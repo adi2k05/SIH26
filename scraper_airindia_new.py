@@ -10,7 +10,7 @@ from patchright.sync_api import sync_playwright
 IST = timezone(timedelta(hours=5, minutes=30))
 FRONTEND_ERROR_THRESHOLD = 3          # 3 continuous frontend/render errors -> 30-min rest
 COOLDOWN_SECONDS = 30 * 60            # 30 minutes straight
-MAX_COOLDOWNS_PER_RUN = 4             # Safety cap so it never loops infinitely
+MAX_COOLDOWNS_PER_RUN = 6             # Safety cap so it never loops infinitely
 
 
 class FrontendErrorException(Exception):

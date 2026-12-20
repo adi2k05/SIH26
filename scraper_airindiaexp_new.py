@@ -7,13 +7,14 @@ import re
 import random
 
 IST = timezone(timedelta(hours=5, minutes=30))
-WAF_RESET_THRESHOLD = 2          # 2 continuous 'Take a Break' -> full WAF browser reset
+WAF_RESET_THRESHOLD = 2          # 2 continuous WAF blocks/stalls -> full WAF browser reset
+SKELETON_TIMEOUT_THRESHOLD = 2   # 2 continuous 35s skeleton hangs -> treat as silent WAF block
 COOLDOWN_SECONDS = 30 * 60       # 30 minutes straight if error persists after WAF reset
-MAX_COOLDOWNS_PER_RUN = 4
+MAX_COOLDOWNS_PER_RUN = 8
 
 
 class WafBlockException(Exception):
-    """Raised when Air India Express triggers 'Take a Break' WAF rate limit."""
+    """Raised when Air India Express triggers 'Take a Break' or silent WAF skeleton stalling."""
     pass
 
 
@@ -87,17 +88,19 @@ def click_red_zone_while_loading(page, max_timeout=35.0):
         except Exception:
             txt = ""
 
-        if "Flight Details" in txt or "Departing Flights" in txt:
+        lower_txt = txt.lower()
+
+        if "flight details" in lower_txt or "departing flights" in lower_txt:
             elapsed = time.time() - start_time
             print(f"🎉 Flights rendered! (Delivered {click_count} clicks in red zone in {elapsed:.2f}s)", flush=True)
             return "SUCCESS"
 
-        if "We couldn't find any flights" in txt or "No flights scheduled" in txt:
+        if "we couldn't find any flights" in lower_txt or "no flights scheduled" in lower_txt:
             elapsed = time.time() - start_time
             print(f"ℹ️ 'No flights' detected after {click_count} clicks in {elapsed:.2f}s.", flush=True)
             return "NO_FLIGHTS"
 
-        if "Take a Break" in txt or "Search after some time" in txt:
+        if "take a break" in lower_txt or "search after some time" in lower_txt:
             elapsed = time.time() - start_time
             print(f"🛡️ WAF 'Take a Break' detected on page after {click_count} clicks in {elapsed:.2f}s!", flush=True)
             return "WAF_BLOCKED"
@@ -146,7 +149,7 @@ def extract_flights(page, origin, dest):
     seen_flight_numbers = set()
 
     page.wait_for_timeout(1000)
-    text = page.evaluate("() => document.body.innerText")
+    text = page.evaluate("() => document.body ? document.body.innerText : ''")
 
     if "Nearby Airports" in text:
         text = text.split("Nearby Airports")[0]
@@ -224,6 +227,7 @@ def run_airindia_express_scraper():
     print("Launching Native Air India Express (Direct URL + Live Click Telemetry + 30-Min Circuit Breaker)...", flush=True)
 
     consecutive_waf_blocks = 0
+    consecutive_skeleton_timeouts = 0
     waf_defense_attempted = False
     cooldowns_used = 0
     abort_run = False
@@ -271,9 +275,15 @@ def run_airindia_express_scraper():
                             result_state = click_red_zone_while_loading(page, max_timeout=35.0)
                             page.wait_for_timeout(800)
                             text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                            lower_text = text.lower()
 
                             # Step 4: Instant WAF detection & cooldown
-                            if result_state == "WAF_BLOCKED" or "Take a Break" in text or "Search after some time" in text:
+                            hit_take_a_break = (
+                                result_state == "WAF_BLOCKED"
+                                or "take a break" in lower_text
+                                or "search after some time" in lower_text
+                            )
+                            if hit_take_a_break:
                                 print("🛡️ WAF Rate Limit detected ('Take a Break')! Purging CDP and resting 16s...", flush=True)
                                 clear_browser_data(page)
                                 time.sleep(16)
@@ -283,10 +293,18 @@ def run_airindia_express_scraper():
                                 reload_state = click_red_zone_while_loading(page, max_timeout=25.0)
                                 page.wait_for_timeout(800)
                                 text = page.evaluate("() => document.body ? document.body.innerText : ''")
-                                if reload_state != "SUCCESS" and ("Take a Break" in text or "Search after some time" in text):
-                                    raise WafBlockException("WAF Rate Limit Block ('Take a Break')")
+                                lower_text = text.lower()
 
-                            if "We couldn't find any flights" in text:
+                                if reload_state == "WAF_BLOCKED" or "take a break" in lower_text or "search after some time" in lower_text:
+                                    raise WafBlockException("WAF Rate Limit Block ('Take a Break') persisted after reload.")
+
+                                # If reload timed out on skeleton, still try extraction once (catches late renders)
+                                if reload_state == "TIMEOUT":
+                                    late_flights = extract_flights(page, origin, dest)
+                                    if not late_flights:
+                                        raise WafBlockException("WAF skeleton timeout after 'Take a Break' reload.")
+
+                            if "we couldn't find any flights" in lower_text or "no flights scheduled" in lower_text:
                                 print(f"Info: Air India Express does not operate flights on {route} for T+{window}.", flush=True)
                                 with sqlite3.connect('airfare_index.db', timeout=30) as conn:
                                     ensure_raw_fares_table(conn)
@@ -296,6 +314,7 @@ def run_airindia_express_scraper():
                                     ''', ("Air India Express", route, window, "Air India Express Direct"))
                                     conn.commit()
                                 consecutive_waf_blocks = 0
+                                consecutive_skeleton_timeouts = 0
                                 waf_defense_attempted = False
                                 try:
                                     context.close()
@@ -324,6 +343,7 @@ def run_airindia_express_scraper():
                                     ])
                                     conn.commit()
                                 consecutive_waf_blocks = 0
+                                consecutive_skeleton_timeouts = 0
                                 waf_defense_attempted = False
                                 try:
                                     context.close()
@@ -332,6 +352,13 @@ def run_airindia_express_scraper():
                                 slot_done = True
                                 break
                             else:
+                                # Detect silent WAF skeleton stalls
+                                if result_state == "TIMEOUT":
+                                    consecutive_skeleton_timeouts += 1
+                                    if consecutive_waf_blocks > 0 or waf_defense_attempted or consecutive_skeleton_timeouts >= SKELETON_TIMEOUT_THRESHOLD:
+                                        raise WafBlockException(
+                                            f"Silent WAF skeleton timeout (#{consecutive_skeleton_timeouts}) with zero flights."
+                                        )
                                 raise Exception("Zero valid flights parsed.")
 
                         except WafBlockException as e:
@@ -362,6 +389,7 @@ def run_airindia_express_scraper():
                                     f"WAF block persisted even after full WAF browser reset (Cooldown {cooldowns_used}/{MAX_COOLDOWNS_PER_RUN})."
                                 )
                                 consecutive_waf_blocks = 0
+                                consecutive_skeleton_timeouts = 0
                                 waf_defense_attempted = False
                                 browser = p.chromium.launch(headless=False)
                                 break
@@ -374,6 +402,7 @@ def run_airindia_express_scraper():
                                     pass
                                 time.sleep(30)
                                 browser = p.chromium.launch(headless=False)
+                                consecutive_skeleton_timeouts = 0
                                 waf_defense_attempted = True
                                 break
 
