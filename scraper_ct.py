@@ -3,12 +3,14 @@ from datetime import datetime, timedelta, timezone
 import urllib.parse
 import sqlite3
 import random
+import shutil
 import traceback
 import re
 import time
 import os
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ROTATE_EVERY_SCRAPES = 30  # Rotate profile before Cleartrip's ~40-45 request bucket empties
 
 
 def ensure_raw_fares_table(conn):
@@ -41,6 +43,46 @@ def is_already_scraped(route, window, source):
             return False
 
 
+def reset_profile_directory(profile_dir):
+    """Deletes cleartrip_browser_profile to get a fresh session bucket."""
+    if not os.path.exists(profile_dir):
+        return
+    for _ in range(3):
+        try:
+            shutil.rmtree(profile_dir)
+            print("🗑️ Reset Cleartrip browser profile for a fresh session bucket.", flush=True)
+            return
+        except Exception:
+            time.sleep(1.5)
+    shutil.rmtree(profile_dir, ignore_errors=True)
+    print("🗑️ Cleared Cleartrip browser profile (best-effort cleanup).", flush=True)
+
+
+def launch_cleartrip_browser(p, user_data_dir):
+    """Launches a persistent Chrome context for Cleartrip."""
+    return p.chromium.launch_persistent_context(
+        user_data_dir=user_data_dir,
+        channel="chrome",
+        headless=False,
+        viewport={"width": 1920, "height": 1080},
+        args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+        ignore_default_args=["--enable-automation"]
+    )
+
+
+def rotate_cleartrip_session(p, context, user_data_dir, reason):
+    """Closes current browser, purges profile folder, and launches a clean session."""
+    print(f"🔄 {reason} Rotating Cleartrip profile...", flush=True)
+    try:
+        context.close()
+    except Exception:
+        pass
+    time.sleep(2.5)
+    reset_profile_directory(user_data_dir)
+    time.sleep(2.5)
+    return launch_cleartrip_browser(p, user_data_dir)
+
+
 def run_cmt_pipeline_scraper():
     advance_windows = [1, 7, 15, 30, 45]
     top_20_routes = [
@@ -57,19 +99,16 @@ def run_cmt_pipeline_scraper():
         "MAA": "Chennai", "AMD": "Ahmedabad"
     }
 
-    print("Launching Cleartrip Pipeline Scraper (Targeted Filter Removal & Cooldowns Intact)...", flush=True)
+    print(
+        f"Launching Cleartrip Pipeline Scraper (Auto Profile Rotation every {ROTATE_EVERY_SCRAPES} scrapes + Reset on Timeout)...",
+        flush=True,
+    )
 
     user_data_dir = os.path.join(os.getcwd(), "cleartrip_browser_profile")
+    scrapes_since_reset = 0
 
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=user_data_dir,
-            channel="chrome",
-            headless=False,
-            viewport={"width": 1920, "height": 1080},
-            args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
-            ignore_default_args=["--enable-automation"]
-        )
+        context = launch_cleartrip_browser(p, user_data_dir)
 
         try:
             for route_idx, route in enumerate(top_20_routes):
@@ -94,6 +133,16 @@ def run_cmt_pipeline_scraper():
                         print(f"⏩ Cleartrip: {route} | T+{window} already collected today. Skipping.", flush=True)
                         continue
 
+                    # --- PROACTIVE PROFILE ROTATION BEFORE BUCKET EMPTIES ---
+                    if scrapes_since_reset >= ROTATE_EVERY_SCRAPES:
+                        context = rotate_cleartrip_session(
+                            p,
+                            context,
+                            user_data_dir,
+                            f"Reached {scrapes_since_reset} scrapes on current profile.",
+                        )
+                        scrapes_since_reset = 0
+
                     scraped_any_window = True
                     future_date_obj = datetime.now(IST) + timedelta(days=window)
                     date_str = future_date_obj.strftime("%d/%m/%Y")
@@ -111,6 +160,8 @@ def run_cmt_pipeline_scraper():
                         page = context.pages[0] if context.pages else context.new_page()
 
                         try:
+                            scrapes_since_reset += 1
+
                             # Reverted URL to native working structure
                             url = f"https://www.cleartrip.com/flights/results?adults=1&childs=0&infants=0&class=Economy&depart_date={date_str}&from={origin}&to={dest}&intl=n&origin={origin_encoded}&destination={dest_encoded}"
 
@@ -237,7 +288,14 @@ def run_cmt_pipeline_scraper():
                         except Exception as e:
                             print(f"⚠️ Cleartrip Attempt {attempt} failed: {e}", flush=True)
                             if attempt == 1:
-                                time.sleep(4)
+                                # --- REACTIVE PROFILE PURGE ON TIMEOUT / RATE-LIMIT ---
+                                context = rotate_cleartrip_session(
+                                    p,
+                                    context,
+                                    user_data_dir,
+                                    "Timeout or possible rate-limit bucket exhaustion.",
+                                )
+                                scrapes_since_reset = 0
 
                     if success and not is_last_window:
                         jitter = random.uniform(4.0, 7.0)
