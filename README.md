@@ -1,4 +1,4 @@
-# SIH26 - MoSPI AirfareX Data Pipeline
+# SIH26 - AirfareX Data Pipeline
 
 An enterprise-grade, Python-based data pipeline and analytics engine for aggregating airline fare data across multiple Indian OTAs and direct carrier platforms. Developed for the Smart India Hackathon (SIH26), this project implements high-stealth web scraping to bypass advanced WAFs (Web Application Firewalls) and stores the data in a unified SQLite architecture for macroeconomic price indexing and machine learning analysis.
 
