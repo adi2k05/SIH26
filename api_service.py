@@ -1,62 +1,275 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+import glob
+import json
+import math
+import os
+import sqlite3
+import threading
+
 from fastapi import FastAPI, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
-from typing import Optional
-from datetime import datetime, timedelta, timezone
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
 IST = timezone(timedelta(hours=5, minutes=30))
-import sqlite3
-import math
-import glob
-import os
+STREAM_BATCH_SIZE = 1000
+RAW_FARES_COLUMNS = (
+    "id",
+    "timestamp",
+    "airline",
+    "flight_number",
+    "route",
+    "advance_window_days",
+    "base_fare",
+    "taxes_fees",
+    "total_fare",
+    "ota_source",
+    "departure_time",
+)
+
+_catalog_lock = threading.Lock()
+_catalog_compute_lock = threading.Lock()
+_catalog_cache = {
+    "signature": None,
+    "shards": None,
+    "stats": None,
+    "computing": False,
+}
+
+
+def _discover_db_files():
+    files = []
+    if os.path.exists("airfare_index.db"):
+        files.append("airfare_index.db")
+    archive_dbs = sorted(
+        f for f in glob.glob("*_airfare_index.db") if f != "airfare_index.db"
+    )
+    files.extend(archive_dbs)
+    return files
+
+
+def _get_db_signature():
+    sig = []
+    for path in _discover_db_files():
+        try:
+            st = os.stat(path)
+            sig.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(sig)
+
+
+def _open_readonly_conn(db_path: str) -> sqlite3.Connection:
+    """Opens SQLite with strict low-RAM pragmas suitable for Render's 512 MB tier."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.execute("PRAGMA query_only = ON;")
+    conn.execute("PRAGMA temp_store = FILE;")
+    conn.execute("PRAGMA cache_size = -1500;")  # ~1.5 MB cap per connection
+    conn.execute("PRAGMA mmap_size = 0;")       # Prevent large DB files from inflating RSS
+    return conn
+
+
+def _scan_shards_and_stats():
+    """
+    Scans each SQLite shard one at a time (never attaching all DBs simultaneously)
+    to record per-shard (min_ts, max_ts) bounds for query pruning + homepage stats.
+    """
+    db_files = _discover_db_files()
+    shards = []
+    total_records = 0
+    latest_ts = None
+
+    for path in db_files:
+        conn = None
+        try:
+            conn = _open_readonly_conn(path)
+            row = conn.execute(
+                "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM raw_fares"
+            ).fetchone()
+            cnt = int(row[0] or 0)
+            min_ts, max_ts = row[1], row[2]
+            shards.append(
+                {
+                    "path": path,
+                    "count": cnt,
+                    "min_ts": min_ts,
+                    "max_ts": max_ts,
+                }
+            )
+            total_records += cnt
+            if max_ts and (latest_ts is None or max_ts > latest_ts):
+                latest_ts = max_ts
+        except sqlite3.Error:
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+
+    if latest_ts:
+        date_part = latest_ts.split(" ")[0]
+        try:
+            dt_obj = datetime.strptime(date_part, "%Y-%m-%d")
+            latest_date_str = dt_obj.strftime("%b %d, %Y")
+            next_date_part = (dt_obj + timedelta(days=1)).strftime("%Y-%m-%d")
+
+            today_records = 0
+            for shard in shards:
+                if shard["max_ts"] and shard["max_ts"] >= date_part:
+                    conn = None
+                    try:
+                        conn = _open_readonly_conn(shard["path"])
+                        c_val = conn.execute(
+                            "SELECT COUNT(*) FROM raw_fares WHERE timestamp >= ? AND timestamp < ?",
+                            (date_part, next_date_part),
+                        ).fetchone()[0]
+                        today_records += int(c_val or 0)
+                    except sqlite3.Error:
+                        continue
+                    finally:
+                        if conn is not None:
+                            conn.close()
+        except ValueError:
+            latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
+            today_records = 0
+    else:
+        latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
+        today_records = 0
+
+    stats = {
+        "latest_date": latest_date_str,
+        "total_records": f"{total_records:,}+" if total_records else "0",
+        "today_records": f"{today_records:,}+" if today_records else "0",
+    }
+    return shards, stats
+
+
+def _refresh_catalog_single_flight(target_sig):
+    """Single-flight refresh so concurrent requests never launch duplicate full scans."""
+    with _catalog_compute_lock:
+        with _catalog_lock:
+            if (
+                _catalog_cache["shards"] is not None
+                and _catalog_cache["signature"] == target_sig
+            ):
+                _catalog_cache["computing"] = False
+                return _catalog_cache["shards"], _catalog_cache["stats"]
+
+        shards, stats = _scan_shards_and_stats()
+        with _catalog_lock:
+            _catalog_cache["signature"] = target_sig
+            _catalog_cache["shards"] = shards
+            _catalog_cache["stats"] = stats
+            _catalog_cache["computing"] = False
+        return shards, stats
+
+
+def get_shard_catalog(blocking: bool = True):
+    """Returns (shards, stats). Non-blocking mode triggers a background refresh if stale."""
+    sig = _get_db_signature()
+    with _catalog_lock:
+        if _catalog_cache["shards"] is not None and _catalog_cache["signature"] == sig:
+            return _catalog_cache["shards"], _catalog_cache["stats"]
+
+        if not blocking:
+            if not _catalog_cache["computing"]:
+                _catalog_cache["computing"] = True
+                threading.Thread(
+                    target=_refresh_catalog_single_flight,
+                    args=(sig,),
+                    daemon=True,
+                ).start()
+            return _catalog_cache["shards"], _catalog_cache["stats"]
+
+    return _refresh_catalog_single_flight(sig)
+
+
+def select_matching_shards(
+    min_ts_bound: Optional[str] = None,
+    max_ts_exclusive: Optional[str] = None,
+):
+    """Prunes SQLite shards whose [min_ts, max_ts] range cannot overlap the query window."""
+    shards, _ = get_shard_catalog(blocking=True)
+    if not shards:
+        return []
+
+    selected = []
+    for shard in shards:
+        s_min = shard["min_ts"]
+        s_max = shard["max_ts"]
+        if not s_min or not s_max:
+            continue
+        if min_ts_bound is not None and s_max < min_ts_bound:
+            continue
+        if max_ts_exclusive is not None and s_min >= max_ts_exclusive:
+            continue
+        selected.append(shard["path"])
+    return selected
+
+
+def open_pruned_db(db_paths: list[str]):
+    """
+    Opens ONLY the required shard(s) for a query.
+    When 1 shard matches, queries main.raw_fares directly with zero ATTACH/UNION overhead.
+    """
+    if not db_paths:
+        return None, None
+
+    conn = _open_readonly_conn(db_paths[0])
+    if len(db_paths) == 1:
+        return conn, "main.raw_fares"
+
+    parts = ["SELECT * FROM main.raw_fares"]
+    for idx, db_file in enumerate(db_paths[1:]):
+        alias = f"arc_{idx}"
+        escaped = db_file.replace("'", "''")
+        conn.execute(f"ATTACH DATABASE '{escaped}' AS {alias}")
+        parts.append(f"SELECT * FROM {alias}.raw_fares")
+
+    union_source = f"(SELECT * FROM ({' UNION ALL '.join(parts)})) AS raw_fares"
+    return conn, union_source
+
+
+def query_pruned_db(
+    query: str,
+    args: tuple = (),
+    min_ts_bound: Optional[str] = None,
+    max_ts_exclusive: Optional[str] = None,
+):
+    db_paths = select_matching_shards(min_ts_bound=min_ts_bound, max_ts_exclusive=max_ts_exclusive)
+    if not db_paths:
+        return []
+
+    conn, table_source = open_pruned_db(db_paths)
+    try:
+        conn.row_factory = sqlite3.Row
+        sql = query.replace("raw_fares", table_source)
+        return [dict(row) for row in conn.execute(sql, args).fetchall()]
+    finally:
+        conn.close()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Pre-warm shard bounds & homepage banner stats in background on boot
+    get_shard_catalog(blocking=False)
+    yield
+
 
 app = FastAPI(
     title="AirfareX API",
     docs_url="/swagger",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
 )
 
-def get_unified_db():
-    conn = sqlite3.connect("airfare_index.db")
-    archive_dbs = sorted([f for f in glob.glob("*_airfare_index.db") if f != "airfare_index.db"])
-    
-    if not archive_dbs:
-        return conn, "raw_fares"
-    
-    parts = ["SELECT * FROM main.raw_fares"]
-    for idx, db_file in enumerate(archive_dbs):
-        alias = f"arc_{idx}"
-        conn.execute(f"ATTACH DATABASE '{db_file}' AS {alias}")
-        parts.append(f"SELECT * FROM {alias}.raw_fares")
-    
-    union_source = f"(SELECT * FROM ({' UNION ALL '.join(parts)})) AS raw_fares"
-    return conn, union_source
-
-def query_db(query: str, args: tuple = ()):
-    conn, table_source = get_unified_db()
-    try:
-        conn.row_factory = sqlite3.Row
-        sql = query.replace("raw_fares", table_source) if table_source != "raw_fares" else query
-        return [dict(row) for row in conn.execute(sql, args).fetchall()]
-    finally:
-        conn.close()
-
-def query_db_scalar(query: str, args: tuple = ()):
-    conn, table_source = get_unified_db()
-    try:
-        cursor = conn.cursor()
-        sql = query.replace("raw_fares", table_source) if table_source != "raw_fares" else query
-        cursor.execute(sql, args)
-        row = cursor.fetchone()
-        return row[0] if row else 0
-    finally:
-        conn.close()
 
 DOCUMENTATION_HTML = """
 <!DOCTYPE html>
@@ -317,7 +530,7 @@ DOCUMENTATION_HTML = """
                 
                 <div class="live-status-banner">
                     <span class="status-dot"></span>
-                    <p><strong>System Live & Superior Data Integrity:</strong> This API holds over <strong>{{TOTAL_RECORDS}}</strong> total historical records. As of <strong>{{LATEST_DATE}}</strong>, the pipeline successfully synchronized <strong>{{TODAY_RECORDS}}</strong> live market records.</p>
+                    <p><strong>System Live & Superior Data Integrity:</strong> This API holds over <strong id="stat-total">{{TOTAL_RECORDS}}</strong> total historical records. As of <strong id="stat-date">{{LATEST_DATE}}</strong>, the pipeline successfully synchronized <strong id="stat-today">{{TODAY_RECORDS}}</strong> live market records.</p>
                 </div>
 
                 <div class="meta-box">
@@ -627,6 +840,18 @@ else:
             }, 2000); 
         });
 
+        // Hydrate live stats asynchronously if server cache was still warming up on cold start
+        if (document.getElementById('stat-total')?.textContent === 'Syncing...') {
+            fetch('/api/stats')
+                .then(r => r.json())
+                .then(s => {
+                    if (s.total_records) document.getElementById('stat-total').textContent = s.total_records;
+                    if (s.latest_date) document.getElementById('stat-date').textContent = s.latest_date;
+                    if (s.today_records) document.getElementById('stat-today').textContent = s.today_records;
+                })
+                .catch(() => {});
+        }
+
         // Copy Code Functionality
         function copyCode(button) {
             const preElement = button.nextElementSibling.querySelector('pre');
@@ -650,150 +875,220 @@ else:
 </html>
 """
 
+
+@app.get("/api/stats", include_in_schema=False)
+def get_stats():
+    _, stats = get_shard_catalog(blocking=True)
+    return stats
+
+
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/docs", response_class=HTMLResponse, include_in_schema=False)
 def get_documentation():
-    # Dynamically fetch the latest date, total record count, and today's record count
-    try:
-        total_records = query_db_scalar("SELECT COUNT(*) FROM raw_fares")
-        latest_ts = query_db_scalar("SELECT MAX(timestamp) FROM raw_fares")
-        
-        if latest_ts:
-            # Extract just the "YYYY-MM-DD" portion to query today's specific count
-            date_part = latest_ts.split(" ")[0]
-            latest_date_str = datetime.strptime(date_part, "%Y-%m-%d").strftime("%b %d, %Y")
-            
-            # Fetch how many records were inserted on this exact latest date
-            today_records = query_db_scalar("SELECT COUNT(*) FROM raw_fares WHERE date(timestamp) = ?", (date_part,))
-        else:
-            latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
-            today_records = 0
-            
-        total_str = f"{total_records:,}+" if total_records else "0"
-        today_str = f"{today_records:,}+" if today_records else "0"
-        
-    except Exception:
-        # Fallback in case of database or parsing failure
+    _, stats = get_shard_catalog(blocking=False)
+
+    if stats:
+        latest_date_str = stats["latest_date"]
+        total_str = stats["total_records"]
+        today_str = stats["today_records"]
+    else:
         latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
-        total_str = "2,573,655+"
-        today_str = "59,668+"
-        
-    # Inject the dynamic values into the HTML template placeholders
-    dynamic_html = DOCUMENTATION_HTML.replace(
-        "{{LATEST_DATE}}", latest_date_str
-    ).replace(
-        "{{TOTAL_RECORDS}}", total_str
-    ).replace(
-        "{{TODAY_RECORDS}}", today_str
+        total_str = "Syncing..."
+        today_str = "Syncing..."
+
+    return (
+        DOCUMENTATION_HTML
+        .replace("{{LATEST_DATE}}", latest_date_str)
+        .replace("{{TOTAL_RECORDS}}", total_str)
+        .replace("{{TODAY_RECORDS}}", today_str)
     )
-    
-    return dynamic_html
 
 
 @app.get("/health", tags=["Monitoring"])
 def health_check():
     """
-    Lightweight endpoint for UptimeRobot monitoring. 
-    Verifies that the application is running and the SQLite database is accessible.
+    Lightweight endpoint for UptimeRobot/cron-job.org monitoring.
+    Verifies active DB accessibility without attaching archive shards.
     """
+    conn = None
     try:
-        conn, table_source = get_unified_db()
-        # Perform a fast, lightweight query to ensure DB integrity
-        sql = f"SELECT 1 FROM {table_source} LIMIT 1"
-        conn.execute(sql).fetchone()
-        conn.close()
+        db_files = _discover_db_files()
+        if not db_files:
+            raise FileNotFoundError("No SQLite database file found.")
+        conn = _open_readonly_conn(db_files[0])
+        conn.execute("SELECT 1 FROM raw_fares LIMIT 1").fetchone()
         return {"status": "operational", "database": "connected", "environment": "production"}
     except Exception as e:
         return {"status": "degraded", "database": "disconnected", "error": str(e)}
+    finally:
+        if conn is not None:
+            conn.close()
+
 
 @app.head("/health", include_in_schema=False)
 def health_check_head():
     return Response(status_code=200)
+
 
 @app.get("/api/fares/raw")
 def get_raw_fares(
     hours_back: int = Query(24, description="Lookback window in hours (ignored if date is passed)"),
     date: Optional[str] = Query(None, description="Specific scrape date in YYYY-MM-DD format"),
     page: int = Query(1, ge=1, description="Page number starting from 1"),
-    size: int = Query(50000, ge=1, le=50000, description="Records per page (max 50,000)")
+    size: int = Query(50000, ge=1, le=50000, description="Records per page (max 50,000)"),
 ):
+    min_bound = None
+    max_exclusive = None
+
     if date:
-        count_query = "SELECT COUNT(*) FROM raw_fares WHERE date(timestamp) = ? AND total_fare IS NOT NULL"
-        data_query_base = """
-            SELECT id, timestamp, airline, flight_no as flight_number, route, 
-                   advance_window_days, base_fare, taxes_fees, total_fare, 
-                   ota_source, departure_time
-            FROM raw_fares 
-            WHERE date(timestamp) = ? AND total_fare IS NOT NULL
-        """
-        filter_params = (date,)
+        try:
+            dt_obj = datetime.strptime(date.strip(), "%Y-%m-%d")
+            start_ts = dt_obj.strftime("%Y-%m-%d")
+            end_ts = (dt_obj + timedelta(days=1)).strftime("%Y-%m-%d")
+            min_bound = start_ts
+            max_exclusive = end_ts
+            where_clause = "timestamp >= ? AND timestamp < ? AND total_fare IS NOT NULL"
+            filter_params = (start_ts, end_ts)
+        except ValueError:
+            where_clause = "date(timestamp) = ? AND total_fare IS NOT NULL"
+            filter_params = (date,)
     else:
-        time_modifier = f"-{hours_back} hours"
-        count_query = """
-            SELECT COUNT(*) FROM raw_fares 
-            WHERE timestamp >= datetime('now', '+5 hours', '+30 minutes', ?) 
-            AND total_fare IS NOT NULL
-        """
-        data_query_base = """
-            SELECT id, timestamp, airline, flight_no as flight_number, route, 
-                   advance_window_days, base_fare, taxes_fees, total_fare, 
-                   ota_source, departure_time
-            FROM raw_fares 
-            WHERE timestamp >= datetime('now', '+5 hours', '+30 minutes', ?) 
-            AND total_fare IS NOT NULL
-        """
-        filter_params = (time_modifier,)
+        cutoff_ts = (datetime.now(IST) - timedelta(hours=hours_back)).strftime("%Y-%m-%d %H:%M:%S")
+        min_bound = cutoff_ts
+        where_clause = "timestamp >= ? AND total_fare IS NOT NULL"
+        filter_params = (cutoff_ts,)
 
-    total_records = query_db_scalar(count_query, filter_params)
+    db_paths = select_matching_shards(min_ts_bound=min_bound, max_ts_exclusive=max_exclusive)
+
+    if not db_paths:
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "pagination": {
+                    "total_records": 0,
+                    "page": page,
+                    "size": size,
+                    "total_pages": 1,
+                    "has_next": False,
+                },
+                "records_count": 0,
+                "data": [],
+            }
+        )
+
+    conn, table_source = open_pruned_db(db_paths)
+    try:
+        total_records = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM {table_source} WHERE {where_clause}",
+                filter_params,
+            ).fetchone()[0]
+            or 0
+        )
+    finally:
+        conn.close()
+
     total_pages = math.ceil(total_records / size) if total_records > 0 else 1
-
     offset = (page - 1) * size
-    data_query = f"{data_query_base} ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?"
-    query_params = filter_params + (size, offset)
+    expected_count = max(0, min(size, total_records - offset))
 
-    results = query_db(data_query, query_params)
-
-    return {
-        "status": "ok",
-        "pagination": {
-            "total_records": total_records,
-            "page": page,
-            "size": size,
-            "total_pages": total_pages,
-            "has_next": page < total_pages
-        },
-        "records_count": len(results),
-        "data": results
+    pagination = {
+        "total_records": total_records,
+        "page": page,
+        "size": size,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
     }
+
+    if expected_count == 0:
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "pagination": pagination,
+                "records_count": 0,
+                "data": [],
+            }
+        )
+
+    def stream_raw_json():
+        s_conn, s_source = open_pruned_db(db_paths)
+        try:
+            header = (
+                '{"status":"ok","pagination":'
+                + json.dumps(pagination, separators=(",", ":"))
+                + f',"records_count":{expected_count},"data":['
+            )
+            yield header.encode("utf-8")
+
+            sql = f"""
+                SELECT id, timestamp, airline, flight_no as flight_number, route,
+                       advance_window_days, base_fare, taxes_fees, total_fare,
+                       ota_source, departure_time
+                FROM {s_source}
+                WHERE {where_clause}
+                ORDER BY timestamp ASC, id ASC
+                LIMIT ? OFFSET ?
+            """
+            cur = s_conn.execute(sql, filter_params + (size, offset))
+
+            first_item = True
+            while True:
+                batch = cur.fetchmany(STREAM_BATCH_SIZE)
+                if not batch:
+                    break
+
+                parts = []
+                for row in batch:
+                    serialized = json.dumps(
+                        dict(zip(RAW_FARES_COLUMNS, row)),
+                        separators=(",", ":"),
+                    )
+                    if first_item:
+                        parts.append(serialized)
+                        first_item = False
+                    else:
+                        parts.append("," + serialized)
+
+                yield "".join(parts).encode("utf-8")
+
+            yield b"]}"
+        finally:
+            s_conn.close()
+
+    return StreamingResponse(stream_raw_json(), media_type="application/json")
+
 
 @app.get("/api/fares/compare")
 def compare_fares(
     route: str = Query(..., example="DEL-BOM"),
-    window: int = Query(..., example=7)
+    window: int = Query(..., example=7),
 ):
-    q = '''SELECT ota_source, MIN(total_fare) as absolute_lowest_fare, ROUND(AVG(total_fare), 2) as average_fare, COUNT(total_fare) as inventory_count
-           FROM raw_fares 
-           WHERE route = ? AND advance_window_days = ? 
-           AND timestamp >= datetime('now', '+5 hours', '+30 minutes', '-24 hours')
+    cutoff_ts = (datetime.now(IST) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    q = """SELECT ota_source, MIN(total_fare) as absolute_lowest_fare, ROUND(AVG(total_fare), 2) as average_fare, COUNT(total_fare) as inventory_count
+           FROM raw_fares
+           WHERE route = ? AND advance_window_days = ?
+           AND timestamp >= ?
            AND total_fare IS NOT NULL
-           GROUP BY ota_source 
-           ORDER BY absolute_lowest_fare ASC'''
+           GROUP BY ota_source
+           ORDER BY absolute_lowest_fare ASC"""
     return {
         "status": "ok",
         "route": route,
         "window": window,
-        "comparisons": query_db(q, (route, window))
+        "comparisons": query_pruned_db(q, (route, window, cutoff_ts), min_ts_bound=cutoff_ts),
     }
+
 
 @app.get("/api/fares/matrix")
 def fare_matrix():
-    q = '''SELECT route, advance_window_days as window, MIN(total_fare) as cheapest_available_fare, ROUND(AVG(total_fare), 2) as market_average_fare, COUNT(total_fare) as total_competitive_options
-           FROM raw_fares 
-           WHERE timestamp >= datetime('now', '+5 hours', '+30 minutes', '-24 hours')
+    cutoff_ts = (datetime.now(IST) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    q = """SELECT route, advance_window_days as window, MIN(total_fare) as cheapest_available_fare, ROUND(AVG(total_fare), 2) as market_average_fare, COUNT(total_fare) as total_competitive_options
+           FROM raw_fares
+           WHERE timestamp >= ?
            AND total_fare IS NOT NULL
-           GROUP BY route, advance_window_days 
-           ORDER BY route ASC, window ASC'''
+           GROUP BY route, advance_window_days
+           ORDER BY route ASC, window ASC"""
     return {
         "status": "ok",
-        "matrix": query_db(q)
+        "matrix": query_pruned_db(q, (cutoff_ts,), min_ts_bound=cutoff_ts),
     }
