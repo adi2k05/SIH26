@@ -1,84 +1,172 @@
-import undetected_chromedriver as uc
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.common.action_chains import ActionChains
-from datetime import datetime, timedelta, timezone
-import sqlite3
-import subprocess
+import os
+import platform
 import random
+import re
+import subprocess
+import sys
 import time
 import traceback
-import sys
-import os
-import threading
+from datetime import datetime, timedelta
 
-IST = timezone(timedelta(hours=5, minutes=30))
+import undetected_chromedriver as uc
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
-# --- HOTFIX FOR WinError 6 (including Chrome.__del__ unraisable exceptions) ---
-original_excepthook = threading.excepthook
-def suppress_winerror6_excepthook(args):
-    if issubclass(args.exc_type, OSError) and getattr(args.exc_value, 'winerror', None) == 6:
-        pass
-    else:
-        original_excepthook(args)
-threading.excepthook = suppress_winerror6_excepthook
+from scraper_utils import (
+    ADVANCE_WINDOWS,
+    EXIT_COOLDOWN,
+    EXIT_OK,
+    EXIT_YIELDED,
+    IST,
+    KNOWN_CARRIER_PREFIXES_REGEX,
+    TOP_20_ROUTES,
+    has_alternate_airport,
+    has_any_pending_slots,
+    human_settle,
+    infer_airline_from_flight_no,
+    install_winerror6_hooks,
+    is_already_scraped,
+    is_orchestrator_managed,
+    parse_inr_prices,
+    reset_profile_directory,
+    save_fare_rows,
+    save_null_slot,
+    setup_scraper_logging,
+    should_yield,
+    wait_until_condition,
+    write_pipeline_status,
+)
 
-original_sys_excepthook = sys.excepthook
-def suppress_winerror6_sys_excepthook(exc_type, exc_value, exc_traceback):
-    if issubclass(exc_type, OSError) and getattr(exc_value, 'winerror', None) == 6:
-        pass
-    else:
-        original_sys_excepthook(exc_type, exc_value, exc_traceback)
-sys.excepthook = suppress_winerror6_sys_excepthook
+SOURCE_NAME = "MakeMyTrip"
+CONSECUTIVE_BLOCK_THRESHOLD = 2
 
-original_unraisablehook = sys.unraisablehook
-def suppress_winerror6_unraisablehook(unraisable):
-    if (
-        unraisable.exc_type is not None
-        and issubclass(unraisable.exc_type, OSError)
-        and getattr(unraisable.exc_value, 'winerror', None) == 6
-    ):
-        return
-    original_unraisablehook(unraisable)
-sys.unraisablehook = suppress_winerror6_unraisablehook
-# ------------------------------------------------------------------------------
+# MMT serves ~20-25 slots per bucket; a 10m wait only recovers 2-3 slots, while 35m+ refills the bucket.
+# Once >=15 slots have been scraped in a run, a single blocked slot triggers an immediate 35m yield.
+MMT_BUCKET_SOFT_THRESHOLD = 15
+MANAGED_BURST_SLOTS = int(os.environ.get("MMT_BURST_LIMIT", "0"))  # 0 = adaptive (run until bucket wall)
+MMT_BACKOFF_SCHEDULE_SECONDS = (35 * 60, 45 * 60, 60 * 60)
 
+CARD_SELECTOR = ".listingCard, .listingCardWrap, div[class*='listingCard']"
+CARRIER_FLIGHT_RE = re.compile(rf"\b({KNOWN_CARRIER_PREFIXES_REGEX})[-\s]?(\d{{2,4}})\b", re.IGNORECASE)
 
-def ensure_raw_fares_table(conn):
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS raw_fares (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            airline TEXT, route TEXT, advance_window_days INTEGER, base_fare REAL,
-            taxes_fees REAL, total_fare REAL, ota_source TEXT, departure_time TEXT, flight_no TEXT
-        )
-    ''')
+BLOCK_PHRASES = (
+    "network problem",
+    "unable to connect to our systems",
+    "site unavailable",
+    "service unavailable",
+    "temporarily unavailable",
+    "access denied",
+)
+
+NO_FLIGHTS_PHRASES = (
+    "no flights found",
+    "no flights available",
+    "we couldn't find any flights",
+    "no direct or connecting flights",
+)
 
 
-def is_already_scraped(route, window, source):
-    if os.environ.get("FORCE_RESCRAPE") == "1":
-        return False
-    if not os.path.exists('airfare_index.db'):
-        return False
+def detect_local_chrome_major_version() -> int | None:
+    """
+    Detects the locally installed Google Chrome major version (Windows, macOS, Linux)
+    so undetected_chromedriver automatically stays aligned across silent Chrome updates.
+    """
+    env_override = os.environ.get("CHROME_VERSION_MAIN", "").strip()
+    if env_override.isdigit():
+        return int(env_override)
 
-    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-        c = conn.cursor()
+    sys_name = platform.system()
+    if sys_name == "Windows":
         try:
-            c.execute("""
-                SELECT COUNT(*) FROM raw_fares 
-                WHERE route = ? AND advance_window_days = ? AND ota_source = ? 
-                AND date(timestamp) = date(datetime('now', '+5 hours', '+30 minutes'))
-            """, (route, window, source))
-            return c.fetchone()[0] > 0
-        except sqlite3.OperationalError:
-            return False
+            import winreg
+
+            reg_paths = [
+                (winreg.HKEY_CURRENT_USER, r"Software\Google\Chrome\BLBeacon"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\Google\Chrome\BLBeacon"),
+                (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Google\Chrome\BLBeacon"),
+            ]
+            for hive, subkey in reg_paths:
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        ver, _ = winreg.QueryValueEx(key, "version")
+                        m = re.match(r"^(\d+)\.", str(ver).strip())
+                        if m:
+                            return int(m.group(1))
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            ps_cmd = (
+                "$p = @("
+                "'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',"
+                "'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',"
+                "\"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\""
+                ") | Where-Object { Test-Path $_ } | Select-Object -First 1; "
+                "if ($p) { (Get-Item $p).VersionInfo.ProductVersion }"
+            )
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=8,
+            ).strip()
+            m = re.match(r"^(\d+)\.", out)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+
+    elif sys_name == "Darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+        for exe in candidates:
+            if os.path.exists(exe):
+                try:
+                    out = subprocess.check_output([exe, "--version"], stderr=subprocess.DEVNULL, text=True, timeout=6)
+                    m = re.search(r"(\d+)\.\d+\.\d+", out)
+                    if m:
+                        return int(m.group(1))
+                except Exception:
+                    continue
+    else:
+        for exe in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+            try:
+                out = subprocess.check_output([exe, "--version"], stderr=subprocess.DEVNULL, text=True, timeout=6)
+                m = re.search(r"(\d+)\.\d+\.\d+", out)
+                if m:
+                    return int(m.group(1))
+            except Exception:
+                continue
+
+    return None
 
 
-def dismiss_overlays(driver):
+def parse_chrome_major_from_error(err_msg: str) -> int | None:
+    """Extracts browser major version from Selenium's SessionNotCreatedException mismatch message."""
+    if not err_msg:
+        return None
+    for pattern in (
+        r"Current browser version is\s+(\d+)\.",
+        r"Chrome version\s+(\d+)",
+    ):
+        m = re.search(pattern, err_msg, flags=re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def dismiss_overlays(driver) -> None:
     try:
         driver.execute_script("""
-            let modals = document.querySelectorAll('div[data-cy="outsideModal"], .imageSliderModal, .loginModal, .overlay, .commonModal__close');
+            let modals = document.querySelectorAll(
+                'div[data-cy="outsideModal"], .imageSliderModal, .loginModal, .overlay, .commonModal__close'
+            );
             modals.forEach(m => m.remove());
             document.body.style.overflow = 'auto';
         """)
@@ -86,50 +174,68 @@ def dismiss_overlays(driver):
         pass
 
 
-def check_for_block(driver):
+def get_body_text(driver) -> str:
     try:
-        body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
-        if "network problem" in body_text or "unable to connect to our systems" in body_text:
-            return True
+        return driver.execute_script("return document.body ? document.body.innerText : '';") or ""
     except Exception:
-        pass
-    return False
+        try:
+            return driver.find_element(By.TAG_NAME, "body").text or ""
+        except Exception:
+            return ""
 
 
-def clear_browser_data(driver):
+def check_for_block(driver) -> bool:
+    lower = get_body_text(driver).lower()
+    return any(p in lower for p in BLOCK_PHRASES)
+
+
+def is_no_flights_page(driver) -> bool:
+    lower = get_body_text(driver).lower()
+    if any(p in lower for p in BLOCK_PHRASES):
+        return False
+    return any(p in lower for p in NO_FLIGHTS_PHRASES)
+
+
+def clear_browser_data(driver) -> None:
     try:
-        driver.execute_cdp_cmd('Network.clearBrowserCookies', {})
-        driver.execute_cdp_cmd('Network.clearBrowserCache', {})
-        driver.execute_cdp_cmd('Storage.clearDataForOrigin', {
-            "origin": "https://www.makemytrip.com",
-            "storageTypes": "all"
-        })
+        driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        driver.execute_cdp_cmd("Network.clearBrowserCache", {})
+        driver.execute_cdp_cmd(
+            "Storage.clearDataForOrigin",
+            {"origin": "https://www.makemytrip.com", "storageTypes": "all"},
+        )
         print("🧹 CDP: Cleared poisoned browser session storage and Akamai cookies.", flush=True)
     except Exception:
         pass
 
 
-def kill_stale_mmt_chrome(profile_folder_name="mmt_browser_profile"):
-    """Kills ONLY Chrome processes locked onto mmt_browser_profile (safe for other parallel scrapers)."""
-    if os.name != "nt":
-        return
+def kill_stale_mmt_chrome(profile_folder_name: str = "mmt_browser_profile") -> None:
+    """Kills ONLY Chrome processes locked onto mmt_browser_profile (Windows, macOS, Linux)."""
     try:
-        ps_cmd = (
-            f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-            f"Where-Object {{ $_.CommandLine -like '*{profile_folder_name}*' }} | "
-            f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-        )
+        if os.name == "nt":
+            ps_cmd = (
+                f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                f"Where-Object {{ $_.CommandLine -like '*{profile_folder_name}*' }} | "
+                f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        else:
+            subprocess.run(
+                ["pkill", "-9", "-f", profile_folder_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
     except Exception:
         pass
 
 
-def force_close_mmt_driver(driver):
+def force_close_mmt_driver(driver) -> None:
     """Closes MMT's Chrome + chromedriver cleanly and force-kills only its PID tree if stuck."""
     if not driver:
         return
@@ -152,7 +258,6 @@ def force_close_mmt_driver(driver):
     except Exception:
         pass
 
-    # Give Chrome a brief moment to exit cleanly before force-killing only MMT's PID tree
     time.sleep(1.5)
 
     for pid in (browser_pid, service_pid):
@@ -172,21 +277,54 @@ def force_close_mmt_driver(driver):
             pass
 
 
-def launch_mmt_driver(user_data_dir):
-    """Clears any stale MMT profile lock and launches a fresh uc.Chrome session."""
-    kill_stale_mmt_chrome(os.path.basename(user_data_dir))
-    time.sleep(1.0)
-
+def _build_mmt_options(user_data_dir: str):
     options = uc.ChromeOptions()
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--start-maximized")
+    options.add_argument("--window-size=1920,1080")
     options.add_argument(f"--user-data-dir={user_data_dir}")
     options.add_argument("--disable-background-timer-throttling")
     options.add_argument("--disable-backgrounding-occluded-windows")
     options.add_argument("--disable-renderer-backgrounding")
+    return options
 
-    driver = uc.Chrome(options=options, use_subprocess=True)
-    return driver, WebDriverWait(driver, 35)
+
+def launch_mmt_driver(user_data_dir: str):
+    """
+    Clears any stale MMT profile lock and launches a version-resilient uc.Chrome session.
+    Automatically pins version_main to the locally installed Chrome major version and
+    self-heals if Chrome auto-updated and caused a ChromeDriver version mismatch.
+    """
+    kill_stale_mmt_chrome(os.path.basename(user_data_dir))
+    time.sleep(0.8)
+
+    detected_major = detect_local_chrome_major_version()
+    if detected_major:
+        print(f"🧭 [MMT] Detected local Chrome v{detected_major}. Matching ChromeDriver automatically...", flush=True)
+
+    kwargs = {"use_subprocess": True}
+    if detected_major:
+        kwargs["version_main"] = detected_major
+
+    try:
+        driver = uc.Chrome(options=_build_mmt_options(user_data_dir), **kwargs)
+        return driver, WebDriverWait(driver, 30)
+    except Exception as exc:
+        mismatch_major = parse_chrome_major_from_error(str(exc))
+        if mismatch_major and mismatch_major != detected_major:
+            print(
+                f"🔄 [MMT] ChromeDriver version mismatch detected. Auto-retrying with version_main={mismatch_major}...",
+                flush=True,
+            )
+            kill_stale_mmt_chrome(os.path.basename(user_data_dir))
+            time.sleep(1.0)
+            driver = uc.Chrome(
+                options=_build_mmt_options(user_data_dir),
+                use_subprocess=True,
+                version_main=mismatch_major,
+            )
+            return driver, WebDriverWait(driver, 30)
+        raise
 
 
 def is_dead_session_error(exc: Exception) -> bool:
@@ -202,17 +340,42 @@ def is_dead_session_error(exc: Exception) -> bool:
     return any(m in msg for m in dead_markers)
 
 
-def perform_ui_warmup(driver, wait, origin, dest, target_date):
+def wait_for_selector_js(driver, css_selector: str, timeout_s: float = 10.0, poll_s: float = 0.2) -> bool:
+    return wait_until_condition(
+        None,
+        lambda: bool(
+            driver.execute_script(
+                "let el = document.querySelector(arguments[0]); return !!(el && el.offsetParent !== null);",
+                css_selector,
+            )
+        ),
+        timeout_ms=int(timeout_s * 1000),
+        poll_ms=int(poll_s * 1000),
+    )
+
+
+def perform_ui_warmup(driver, wait, origin: str, dest: str, target_date: datetime) -> None:
     print("Performing UI Warmup (Bypassing Network Block)...", flush=True)
     driver.get("https://www.makemytrip.com/")
-    time.sleep(3)
+
+    wait_until_condition(
+        None,
+        lambda: bool(
+            driver.execute_script(
+                "return !!(document.querySelector('label[for=\"fromCity\"]') || "
+                "document.querySelector('span[data-cy=\"closeModal\"], .commonModal__close'));"
+            )
+        ),
+        timeout_ms=15000,
+        poll_ms=200,
+    )
+    human_settle(None, 250, 450)
 
     if check_for_block(driver):
         raise Exception("WAF Block (Network Problem) triggered on homepage warmup.")
 
-    print("Checking for initial dynamic promo modal (up to 7s)...", flush=True)
-    modal_start = time.time()
-    while time.time() - modal_start < 7.0:
+    modal_deadline = time.monotonic() + 3.0
+    while time.monotonic() < modal_deadline:
         try:
             close_btn = driver.find_element(By.CSS_SELECTOR, 'span[data-cy="closeModal"], .commonModal__close')
             if close_btn.is_displayed():
@@ -224,41 +387,43 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
                 break
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.25)
 
     dismiss_overlays(driver)
-    time.sleep(1)
+    human_settle(None, 200, 350)
 
     print("Selecting departure city...", flush=True)
     from_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="fromCity"]')))
     ActionChains(driver).move_to_element(from_label).click().perform()
-    time.sleep(1.5)
 
-    from_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'input.react-autosuggest__input')))
+    from_input = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "input.react-autosuggest__input")))
+    human_settle(None, 180, 320)
     from_input.send_keys(origin)
-    time.sleep(2.5)
 
-    if not driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if(opt) { opt.click(); return true; } return false;"):
+    if not wait_for_selector_js(driver, 'li[role="option"]', timeout_s=7.0, poll_s=0.2):
         raise Exception(f"No suggestions loaded for origin {origin}")
-    time.sleep(1.5)
+    human_settle(None, 200, 350)
+    driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if (opt) opt.click();")
+    human_settle(None, 250, 450)
 
     print("Selecting destination city...", flush=True)
     try:
-        to_input = driver.find_element(By.CSS_SELECTOR, 'input.react-autosuggest__input')
+        to_input = driver.find_element(By.CSS_SELECTOR, "input.react-autosuggest__input")
         if not to_input.is_displayed():
             raise Exception("Hidden")
     except Exception:
         to_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="toCity"]')))
         ActionChains(driver).move_to_element(to_label).click().perform()
-        time.sleep(1.5)
-        to_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'input.react-autosuggest__input')))
+        to_input = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "input.react-autosuggest__input")))
 
+    human_settle(None, 180, 320)
     to_input.send_keys(dest)
-    time.sleep(2.5)
 
-    if not driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if(opt) { opt.click(); return true; } return false;"):
+    if not wait_for_selector_js(driver, 'li[role="option"]', timeout_s=7.0, poll_s=0.2):
         raise Exception(f"No suggestions loaded for destination {dest}")
-    time.sleep(1.5)
+    human_settle(None, 200, 350)
+    driver.execute_script("let opt = document.querySelector('li[role=\"option\"]'); if (opt) opt.click();")
+    human_settle(None, 250, 450)
 
     target_month_short = target_date.strftime("%b")[:3]
     target_month_full = target_date.strftime("%B")
@@ -272,16 +437,15 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
         for (let c of cells) {{
             let aria = c.getAttribute('aria-label');
             if (aria) {{
-                let parts = aria.split(' '); 
+                let parts = aria.split(' ');
                 if (parts.length >= 4) {{
-                    let cMonth = parts[1].substring(0,3); 
+                    let cMonth = parts[1].substring(0, 3);
                     let cDay = parts[2];
                     let cYear = parts[3];
-                    
+
                     if (cMonth === '{target_month_short}' && cYear === '{target_year}') {{
-                        if (cDay === '{target_day_zero}' || cDay === parseInt('{target_day_zero}').toString()) {{
+                        if (cDay === '{target_day_zero}' || cDay === parseInt('{target_day_zero}', 10).toString()) {{
                             if (c.getAttribute('aria-disabled') === 'true') return false;
-                            
                             let inner = c.querySelector('.dateInnerCell') || c;
                             inner.click();
                             return true;
@@ -296,11 +460,11 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
     js_navigate_calendar = f"""
         let targetTime = new Date('{target_month_full} 1, {target_year}').getTime();
         let captions = document.querySelectorAll('.DayPicker-Caption > div');
-        
+
         if (captions.length > 0) {{
             let visibleStr = captions[0].innerText.replace(/[^a-zA-Z0-9 ]/g, '').trim();
             let visibleTime = new Date(visibleStr.replace(' ', ' 1, ')).getTime();
-            
+
             if (!isNaN(visibleTime) && targetTime < visibleTime) {{
                 let prevBtn = document.querySelector('span[aria-label="Previous Month"], .DayPicker-NavButton--prev');
                 if (prevBtn && prevBtn.getAttribute('aria-disabled') !== 'true') {{
@@ -309,174 +473,312 @@ def perform_ui_warmup(driver, wait, origin, dest, target_date):
                 }}
             }}
         }}
-        
-        let nextBtn = document.querySelector('span[aria-label="Next Month"], .DayPicker-NavButton--next'); 
+
+        let nextBtn = document.querySelector('span[aria-label="Next Month"], .DayPicker-NavButton--next');
         if (nextBtn) nextBtn.click();
     """
 
-    if not driver.execute_script(js_click_date):
+    date_selected = bool(driver.execute_script(js_click_date))
+    if not date_selected:
         try:
             departure_label = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'label[for="departure"]')))
             ActionChains(driver).move_to_element(departure_label).click().perform()
-            time.sleep(1.5)
+            wait_for_selector_js(driver, ".DayPicker-Day", timeout_s=5.0, poll_s=0.2)
         except Exception:
             pass
 
         for _ in range(12):
             if driver.execute_script(js_click_date):
+                date_selected = True
                 break
+            prev_cap = driver.execute_script(
+                "let c = document.querySelector('.DayPicker-Caption > div'); return c ? c.innerText : '';"
+            )
             driver.execute_script(js_navigate_calendar)
-            time.sleep(0.8)
+            wait_until_condition(
+                None,
+                lambda pc=prev_cap: driver.execute_script(
+                    "let c = document.querySelector('.DayPicker-Caption > div'); return c ? c.innerText : '';"
+                ) != pc,
+                timeout_ms=2000,
+                poll_ms=150,
+            )
+            human_settle(None, 120, 220)
 
-    time.sleep(1.5)
+    if not date_selected:
+        raise Exception(f"Failed to select departure date {target_month_short} {target_day_zero}, {target_year}")
+
+    human_settle(None, 250, 450)
     print("Submitting search...", flush=True)
-    search_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, 'button.widgetSearchBtn, a.widgetSearchBtn, p[data-cy="submit"] button, p[data-cy="submit"] a')))
+    search_btn = wait.until(
+        EC.element_to_be_clickable(
+            (By.CSS_SELECTOR, 'button.widgetSearchBtn, a.widgetSearchBtn, p[data-cy="submit"] button, p[data-cy="submit"] a')
+        )
+    )
     ActionChains(driver).move_to_element(search_btn).click().perform()
 
 
-# --- NEW EXTRACTION HELPERS INCORPORATED FROM TEST SCRIPT ---
-def apply_stop_filter(driver, target_stop):
+def apply_stop_filter(driver, target_stop: str) -> bool:
     """
-    Clears all active stop filters using MMT's new 'filterPill' DOM structure,
-    then specifically clicks the target filter ('Non Stop' or '1 Stop')
+    Clears active stop filters and activates target_stop ('Non Stop' or '1 Stop'),
+    polling dynamically for DOM updates instead of burning fixed 6.5s sleeps.
     """
-    driver.execute_script("""
-        let clearBtns = Array.from(document.querySelectorAll('*')).filter(el => el.innerText === 'Clear All' && el.tagName !== 'SCRIPT' && el.children.length === 0);
-        if (clearBtns.length > 0) {
-            clearBtns[0].click();
-        } else {
+    before_sig = driver.execute_script(
+        f"let c = document.querySelectorAll(\"{CARD_SELECTOR}\"); return c.length + ':' + (c[0] ? c[0].innerText.slice(0, 40) : '');"
+    )
+    cleared = bool(
+        driver.execute_script("""
+            let clearBtns = Array.from(document.querySelectorAll('*')).filter(
+                el => el.innerText === 'Clear All' && el.tagName !== 'SCRIPT' && el.children.length === 0
+            );
+            if (clearBtns.length > 0) {
+                clearBtns[0].click();
+                return true;
+            }
+            let clicked = false;
             let activePills = document.querySelectorAll('.filterPillActive');
             activePills.forEach(pill => {
                 if (pill.innerText && (pill.innerText.includes('Non Stop') || pill.innerText.includes('1 Stop'))) {
                     pill.click();
+                    clicked = true;
                 }
             });
-        }
-    """)
-    time.sleep(2.5)
+            return clicked;
+        """)
+    )
+    if cleared:
+        wait_until_condition(
+            None,
+            lambda bs=before_sig: driver.execute_script(
+                f"let c = document.querySelectorAll(\"{CARD_SELECTOR}\"); return (c.length + ':' + (c[0] ? c[0].innerText.slice(0, 40) : '')) !== arguments[0];",
+                bs,
+            ),
+            timeout_ms=2500,
+            poll_ms=200,
+        )
+        human_settle(None, 200, 380)
 
-    driver.execute_script(f"""
-        let pills = document.querySelectorAll('.filterPill');
-        for (let pill of pills) {{
-            if (pill.innerText && pill.innerText.includes('{target_stop}')) {{
-                if (!pill.classList.contains('filterPillActive')) {{
-                    pill.click();
-                }}
-                break;
-            }}
-        }}
-    """)
-    time.sleep(4)
+    mid_sig = driver.execute_script(
+        f"let c = document.querySelectorAll(\"{CARD_SELECTOR}\"); return c.length + ':' + (c[0] ? c[0].innerText.slice(0, 40) : '');"
+    )
+    applied = bool(
+        driver.execute_script(
+            """
+            let target = arguments[0];
+            let pills = document.querySelectorAll('.filterPill');
+            for (let pill of pills) {
+                if (pill.innerText && pill.innerText.includes(target)) {
+                    if (!pill.classList.contains('filterPillActive')) {
+                        pill.click();
+                    }
+                    return true;
+                }
+            }
+            return false;
+            """,
+            target_stop,
+        )
+    )
+    if applied:
+        wait_until_condition(
+            None,
+            lambda ms=mid_sig: driver.execute_script(
+                f"let c = document.querySelectorAll(\"{CARD_SELECTOR}\"); return (c.length + ':' + (c[0] ? c[0].innerText.slice(0, 40) : '')) !== arguments[0];",
+                ms,
+            ),
+            timeout_ms=3500,
+            poll_ms=200,
+        )
+        human_settle(None, 300, 500)
+    return applied
 
 
-def extract_flights_from_dom(driver, origin, dest):
-    js_extract = f"""
-        let results = [];
-        let cards = document.querySelectorAll('.listingCard, .listingCardWrap, div[class*="listingCard"]');
-        
-        cards.forEach(card => {{
-            let cardText = card.innerText || "";
-            let lowerText = cardText.toLowerCase();
-            let lines = cardText.split('\\n').map(l => l.trim()).filter(l => l.length > 0);
-            
-            let hasOrigin = lines.some(l => new RegExp("\\\\b{origin}\\\\b").test(l));
-            let hasDest = lines.some(l => new RegExp("\\\\b{dest}\\\\b").test(l));
-            if (!hasOrigin || !hasDest) return;
-            
-            if ('{dest}' === 'BOM' && lowerText.includes('navi mumbai') && !lowerText.includes('mumbai')) return;
-            if ('{origin}' === 'DEL' && (lowerText.includes('ghaziabad') || lowerText.includes('hindon')) && !lowerText.includes('new delhi')) return;
-            
-            let priceLine = lines.find(l => (l.includes('₹') || l.includes('Rs')) && /\\d/.test(l));
-            if (!priceLine) return;
-            
-            let priceMatch = priceLine.match(/[₹|Rs]\\s*([\\d,]+)/);
-            if (!priceMatch) return;
-            
-            let cleanPrice = parseInt(priceMatch[1].replace(/,/g, ''));
-            if (isNaN(cleanPrice) || cleanPrice < 1000) return;
-            
-            let flightNum = "";
-            let airline = "Unknown";
-            
-            for (let i = 0; i < Math.min(10, lines.length); i++) {{
-                if (/^[A-Z0-9]{{2}}[\\-\\s]?\\d{{3,4}}/i.test(lines[i])) {{
-                    flightNum = lines[i].replace(/\\s+/, '-'); 
-                    if (i > 0) airline = lines[i-1]; 
-                    break;
-                }}
+def parse_mmt_cards(raw_cards: list[dict], origin: str, dest: str, is_one_stop_phase: bool = False) -> list[dict]:
+    """
+    Validates & normalizes MMT card texts in Python:
+    - Bidirectional alternate-airport blocking (NMI/HDO/GOX/Mopa/Hindon/Navi Mumbai)
+    - Fixed safe INR price parsing (eliminates [₹|Rs] bug)
+    - Multi-leg flight number preservation ('6E-101/6E-202') for connecting flights
+    - Canonical airline name recovery via carrier prefix
+    """
+    origin_u, dest_u = origin.upper(), dest.upper()
+    unique: dict[tuple[str, str], dict] = {}
+
+    for item in raw_cards or []:
+        card_text = item.get("text") or ""
+        if len(card_text) < 25:
+            continue
+        if has_alternate_airport(card_text, origin_u, dest_u):
+            continue
+
+        upper_text = card_text.upper()
+        if not (
+            re.search(rf"\b{re.escape(origin_u)}\b", upper_text)
+            and re.search(rf"\b{re.escape(dest_u)}\b", upper_text)
+        ):
+            continue
+
+        prices = parse_inr_prices(card_text, min_fare=1500.0, max_fare=75000.0)
+        if not prices:
+            continue
+        clean_price = min(prices)
+
+        fn_matches = CARRIER_FLIGHT_RE.findall(card_text)
+        if not fn_matches:
+            continue
+
+        norm_nums = []
+        for prefix, num in fn_matches:
+            fn = f"{prefix.upper()}-{num}"
+            if fn not in norm_nums:
+                norm_nums.append(fn)
+
+        if is_one_stop_phase and len(norm_nums) == 1:
+            flight_number = f"{norm_nums[0]}/1STOP"
+        else:
+            flight_number = "/".join(norm_nums)
+
+        lines = [l.strip() for l in card_text.split("\n") if l.strip()]
+        airline = ""
+        for i, line in enumerate(lines[:10]):
+            if CARRIER_FLIGHT_RE.search(line):
+                if i > 0:
+                    airline = lines[i - 1]
+                break
+        if not airline or any(bad in airline.lower() for bad in ("unknown", "partner", "view fares", "makemytrip")):
+            airline = infer_airline_from_flight_no(norm_nums[0], fallback="MakeMyTrip")
+
+        dep_time = (item.get("dep_time") or "").strip()
+        if not re.match(r"^\d{2}:\d{2}$", dep_time):
+            times = re.findall(r"\b(\d{2}:\d{2})\b", card_text)
+            dep_time = times[0] if times else ""
+        if not dep_time:
+            continue
+
+        key = (flight_number, dep_time)
+        if key not in unique or clean_price < unique[key]["total_fare"]:
+            unique[key] = {
+                "airline": airline,
+                "flight_number": flight_number,
+                "departure_time": dep_time,
+                "total_fare": clean_price,
+            }
+
+    return list(unique.values())
+
+
+def extract_flights_from_dom(driver, origin: str, dest: str, is_one_stop_phase: bool = False) -> list[dict]:
+    js_collect = f"""
+        let cards = document.querySelectorAll("{CARD_SELECTOR}");
+        return Array.from(cards).map(card => {{
+            let depNode = card.querySelector('.flightCard_time');
+            let depTime = "";
+            if (depNode && /\\d{{2}}:\\d{{2}}/.test(depNode.innerText || "")) {{
+                depTime = depNode.innerText.match(/\\b(\\d{{2}}:\\d{{2}})\\b/)[0];
             }}
-            
-            if (!flightNum) return;
-            if (airline === "Unknown" && lines.length > 2) airline = lines[0];
-            
-            let depTimeNode = card.querySelector('.flightCard_time');
-            let depTime = "Unknown";
-            if (depTimeNode && /\\d{{2}}:\\d{{2}}/.test(depTimeNode.innerText)) {{
-                depTime = depTimeNode.innerText.match(/\\b(\\d{{2}}:\\d{{2}})\\b/)[0];
-            }} else {{
-                let times = cardText.match(/\\b(\\d{{2}}:\\d{{2}})\\b/g) || [];
-                if (times.length > 0) depTime = times[0];
-            }}
-            
-            results.push({{ 
-                airline: airline, 
-                flight_number: flightNum, 
-                departure_time: depTime, 
-                total_fare: cleanPrice 
-            }});
+            return {{ text: card.innerText || "", dep_time: depTime }};
         }});
-        return results;
     """
 
-    extracted_dict = {}
-    for scroll_attempt in range(25):
-        current_flights = driver.execute_script(js_extract)
-        for f in current_flights:
-            uniq_key = f"{f['flight_number']}_{f['departure_time']}_{f['total_fare']}"
-            extracted_dict[uniq_key] = f
+    collected: dict[str, dict] = {}
+    stagnant = 0
 
-        driver.execute_script("window.scrollBy(0, 900);")
-        time.sleep(1.2)
+    for _ in range(28):
+        batch = driver.execute_script(js_collect) or []
+        prev_count = len(collected)
+        for item in batch:
+            txt = (item.get("text") or "").strip()
+            if len(txt) >= 25 and txt not in collected:
+                collected[txt] = item
 
-        at_bottom = driver.execute_script("return Math.ceil(window.innerHeight + window.scrollY) >= document.body.scrollHeight;")
+        prev_y = driver.execute_script("return window.scrollY;")
+        driver.execute_script("window.scrollBy(0, 1000);")
+        wait_until_condition(
+            None,
+            lambda py=prev_y: driver.execute_script("return window.scrollY;") != py,
+            timeout_ms=800,
+            poll_ms=160,
+        )
+        human_settle(None, 220, 380)
+
+        at_bottom = bool(
+            driver.execute_script(
+                "return Math.ceil(window.innerHeight + window.scrollY) >= document.body.scrollHeight - 4;"
+            )
+        )
         if at_bottom:
-            time.sleep(1.5)
-            current_flights = driver.execute_script(js_extract)
-            for f in current_flights:
-                uniq_key = f"{f['flight_number']}_{f['departure_time']}_{f['total_fare']}"
-                extracted_dict[uniq_key] = f
+            human_settle(None, 350, 550)
+            for item in driver.execute_script(js_collect) or []:
+                txt = (item.get("text") or "").strip()
+                if len(txt) >= 25 and txt not in collected:
+                    collected[txt] = item
             break
 
-    return list(extracted_dict.values())
-# -----------------------------------------------------------------
+        if len(collected) == prev_count:
+            stagnant += 1
+            if stagnant >= 4:
+                break
+        else:
+            stagnant = 0
+
+    return parse_mmt_cards(list(collected.values()), origin, dest, is_one_stop_phase=is_one_stop_phase)
 
 
-def run_mmt_multi_scraper():
-    advance_windows = [1, 7, 15, 30, 45]
-    top_20_routes = [
-        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL",
-        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL",
-        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI",
-        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM",
-        "BLR-HYD", "HYD-BLR", "DEL-AMD", "AMD-DEL"
-    ]
+def get_mmt_cooldown_seconds() -> int:
+    """Returns escalating full-refill backoff duration (35m -> 45m -> 60m) based on orchestrator retry step."""
+    explicit = os.environ.get("MMT_COOLDOWN_SECONDS", "").strip()
+    if explicit.isdigit():
+        return int(explicit)
+    step = int(os.environ.get("SCRAPER_COOLDOWN_STEP", "0") or "0")
+    idx = min(max(step, 0), len(MMT_BACKOFF_SCHEDULE_SECONDS) - 1)
+    return MMT_BACKOFF_SCHEDULE_SECONDS[idx]
 
-    print("Launching MakeMyTrip Pipeline Scraper (Anti-WAF Persistent Profile Mode + Sequential Pill Extraction)...", flush=True)
+
+def run_mmt_multi_scraper() -> int:
+    install_winerror6_hooks()
+    setup_scraper_logging()
+
+    if not has_any_pending_slots(SOURCE_NAME, TOP_20_ROUTES, ADVANCE_WINDOWS):
+        print(f"⏩ {SOURCE_NAME}: All 100/100 slots already collected today. Skipping browser launch.", flush=True)
+        write_pipeline_status("DONE", reason="All slots already collected today", slots_scraped=0)
+        return EXIT_OK
+
+    print(
+        "Launching MakeMyTrip Pipeline Scraper (Dynamic Waits + Auto-Chrome-Version + 35m Refill Backoff)...",
+        flush=True,
+    )
     user_data_dir = os.path.join(os.getcwd(), "mmt_browser_profile")
     profile_name = os.path.basename(user_data_dir)
+    managed = is_orchestrator_managed()
 
-    for route_idx, route in enumerate(top_20_routes):
+    slots_scraped_this_run = 0
+    consecutive_waf_blocks = 0
+    exit_code = EXIT_OK
+    abort_run = False
+
+    for route_idx, route in enumerate(TOP_20_ROUTES):
+        if abort_run:
+            break
         origin, dest = route.split("-")
-        is_last_route = (route_idx == len(top_20_routes) - 1)
+        is_last_route = (route_idx == len(TOP_20_ROUTES) - 1)
 
-        all_done = all(is_already_scraped(route, w, "MakeMyTrip") for w in advance_windows)
-        if all_done:
+        if all(is_already_scraped(route, w, SOURCE_NAME) for w in ADVANCE_WINDOWS):
             print(f"\n⏩ Route {route} completely skipped (already collected today). Moving immediately to next.", flush=True)
             continue
 
-        print(f"\n==================================================", flush=True)
-        print(f"🛫 STARTING ROUTE [{route_idx+1}/20]: {route}", flush=True)
-        print(f"==================================================", flush=True)
+        if should_yield():
+            print("🤝 [MMT] Cooperative yield requested by orchestrator before route start.", flush=True)
+            write_pipeline_status(
+                "YIELDED",
+                reason="Cooperative yield requested by orchestrator",
+                slots_scraped=slots_scraped_this_run,
+            )
+            exit_code = EXIT_YIELDED
+            break
+
+        print("\n==================================================", flush=True)
+        print(f"🛫 STARTING ROUTE [{route_idx + 1}/20]: {route}", flush=True)
+        print("==================================================", flush=True)
 
         driver = None
         try:
@@ -485,12 +787,43 @@ def run_mmt_multi_scraper():
             session_warmed_up = False
             scraped_any_window = False
 
-            for win_idx, window in enumerate(advance_windows):
-                is_last_window = (win_idx == len(advance_windows) - 1)
+            for win_idx, window in enumerate(ADVANCE_WINDOWS):
+                if abort_run:
+                    break
+                is_last_window = (win_idx == len(ADVANCE_WINDOWS) - 1)
 
-                if is_already_scraped(route, window, "MakeMyTrip"):
+                if should_yield():
+                    print("🤝 [MMT] Cooperative yield requested by orchestrator. Closing cleanly...", flush=True)
+                    write_pipeline_status(
+                        "YIELDED",
+                        reason="Cooperative yield requested by orchestrator",
+                        slots_scraped=slots_scraped_this_run,
+                    )
+                    exit_code = EXIT_YIELDED
+                    abort_run = True
+                    break
+
+                if is_already_scraped(route, window, SOURCE_NAME):
                     print(f"⏩ MMT: {route} | T+{window} already collected today. Skipping.", flush=True)
                     continue
+
+                if managed and MANAGED_BURST_SLOTS > 0 and slots_scraped_this_run >= MANAGED_BURST_SLOTS:
+                    cd_sec = get_mmt_cooldown_seconds()
+                    reason = f"Proactive {slots_scraped_this_run}-slot MMT burst complete; resting for bucket refill"
+                    print(f"⏳ [MMT] {reason} ({cd_sec // 60}m cooldown)...", flush=True)
+                    force_close_mmt_driver(driver)
+                    driver = None
+                    kill_stale_mmt_chrome(profile_name)
+                    reset_profile_directory(user_data_dir, label="MMT")
+                    write_pipeline_status(
+                        "COOLDOWN",
+                        cooldown_seconds=cd_sec,
+                        reason=reason,
+                        slots_scraped=slots_scraped_this_run,
+                    )
+                    exit_code = EXIT_COOLDOWN
+                    abort_run = True
+                    break
 
                 scraped_any_window = True
                 target_date = datetime.now(IST) + timedelta(days=window)
@@ -505,75 +838,117 @@ def run_mmt_multi_scraper():
                             perform_ui_warmup(driver, wait, origin, dest, target_date)
                             session_warmed_up = True
                         else:
-                            direct_url = f"https://www.makemytrip.com/flight/search?itinerary={origin}-{dest}-{url_date}&tripType=O&paxType=A-1_C-0_I-0&intl=false&cabinClass=E&lang=eng"
+                            direct_url = (
+                                f"https://www.makemytrip.com/flight/search?"
+                                f"itinerary={origin}-{dest}-{url_date}&tripType=O&paxType=A-1_C-0_I-0"
+                                f"&intl=false&cabinClass=E&lang=eng"
+                            )
                             driver.get(direct_url)
-                            time.sleep(4)
 
-                        if check_for_block(driver):
+                        render_state = {"val": "TIMEOUT"}
+
+                        def _check_mmt_ready():
+                            if check_for_block(driver):
+                                render_state["val"] = "BLOCKED"
+                                return True
+                            if driver.execute_script(f'return document.querySelectorAll("{CARD_SELECTOR}").length > 0;'):
+                                render_state["val"] = "CARDS"
+                                return True
+                            if is_no_flights_page(driver):
+                                render_state["val"] = "EMPTY"
+                                return True
+                            return False
+
+                        wait_until_condition(None, _check_mmt_ready, timeout_ms=20000, poll_ms=350)
+
+                        if render_state["val"] == "BLOCKED":
                             raise Exception("WAF Block (Network Problem) triggered on search URL.")
+
+                        if render_state["val"] == "EMPTY":
+                            print(f"ℹ️ MMT returned no flights for {route} T+{window}. Logging NULL.", flush=True)
+                            save_null_slot("MakeMyTrip", route, window, SOURCE_NAME)
+                            consecutive_waf_blocks = 0
+                            slots_scraped_this_run += 1
+                            success = True
+                            break
 
                         dismiss_overlays(driver)
 
                         flights = []
-                        # --- RAPID RELOAD MECHANISM ---
                         for refresh_count in range(1, 5):
                             print(f"Waiting for flight cards to render (Try {refresh_count}/4)...", flush=True)
                             try:
-                                WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".listingCard, .listingCardWrap, div[class*='listingCard']")))
-                                time.sleep(2)
+                                WebDriverWait(driver, 15).until(
+                                    EC.presence_of_element_located((By.CSS_SELECTOR, CARD_SELECTOR))
+                                )
+                                human_settle(None, 400, 700)
 
-                                # --- NEW SEQUENTIAL FILTER EXTRACTION ---
                                 print("🔄 Phase 1: Extracting Non-Stop flights via pills...", flush=True)
-                                apply_stop_filter(driver, 'Non Stop')
-                                non_stop_flights = extract_flights_from_dom(driver, origin, dest)
+                                apply_stop_filter(driver, "Non Stop")
+                                non_stop_flights = extract_flights_from_dom(driver, origin, dest, is_one_stop_phase=False)
                                 flights.extend(non_stop_flights)
 
                                 driver.execute_script("window.scrollTo(0, 0);")
-                                time.sleep(1)
+                                human_settle(None, 250, 450)
 
                                 print("🔄 Phase 2: Extracting 1-Stop flights via pills...", flush=True)
-                                apply_stop_filter(driver, '1 Stop')
-                                one_stop_flights = extract_flights_from_dom(driver, origin, dest)
+                                apply_stop_filter(driver, "1 Stop")
+                                one_stop_flights = extract_flights_from_dom(driver, origin, dest, is_one_stop_phase=True)
                                 flights.extend(one_stop_flights)
-                                # ----------------------------------------
 
                                 if flights:
                                     break
-                                else:
-                                    print("⚠️ Zero flights parsed on this render. Triggering rapid reload...", flush=True)
-                                    driver.refresh()
-                                    time.sleep(5)
-                                    dismiss_overlays(driver)
+                                if is_no_flights_page(driver):
+                                    break
+
+                                print("⚠️ Zero flights parsed on this render. Triggering rapid reload...", flush=True)
+                                driver.refresh()
+                                wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
+                                dismiss_overlays(driver)
                             except Exception as inner_e:
                                 if is_dead_session_error(inner_e):
                                     raise
+                                if check_for_block(driver):
+                                    raise Exception("WAF Block (Network Problem) triggered during reload.")
                                 print("⚠️ Page timeout or extraction failure. Triggering rapid reload...", flush=True)
                                 driver.refresh()
-                                time.sleep(5)
+                                wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
                                 dismiss_overlays(driver)
 
                         if not flights:
+                            if is_no_flights_page(driver):
+                                print(f"ℹ️ MMT returned no flights for {route} T+{window}. Logging NULL.", flush=True)
+                                save_null_slot("MakeMyTrip", route, window, SOURCE_NAME)
+                                consecutive_waf_blocks = 0
+                                slots_scraped_this_run += 1
+                                success = True
+                                break
                             raise Exception("Zero valid flights extracted after 4 rapid reloads.")
 
-                        # Save successful flights to DB
-                        db_records = []
+                        dedup: dict[tuple[str, str], dict] = {}
                         for f in flights:
-                            base_fare = round(f['total_fare'] * 0.85, 2)
-                            taxes = round(f['total_fare'] * 0.15, 2)
-                            db_records.append((
-                                f['airline'], route, window, base_fare, taxes,
-                                f['total_fare'], "MakeMyTrip", f['departure_time'], f['flight_number']
-                            ))
+                            key = (f["flight_number"], f["departure_time"])
+                            if key not in dedup or f["total_fare"] < dedup[key]["total_fare"]:
+                                dedup[key] = f
 
-                        with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-                            ensure_raw_fares_table(conn)
-                            conn.executemany('''
-                                INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ''', db_records)
-                            conn.commit()
-
-                        print(f"✅ Saved {len(flights)} verified flights (Attempt {attempt}).", flush=True)
+                        db_records = [
+                            (
+                                f["airline"],
+                                route,
+                                window,
+                                round(f["total_fare"] * 0.85, 2),
+                                round(f["total_fare"] * 0.15, 2),
+                                f["total_fare"],
+                                SOURCE_NAME,
+                                f["departure_time"],
+                                f["flight_number"],
+                            )
+                            for f in dedup.values()
+                        ]
+                        save_fare_rows(db_records)
+                        print(f"✅ Saved {len(db_records)} verified flights (Attempt {attempt}).", flush=True)
+                        consecutive_waf_blocks = 0
+                        slots_scraped_this_run += 1
                         success = True
                         break
 
@@ -588,25 +963,59 @@ def run_mmt_multi_scraper():
                             driver = None
                             kill_stale_mmt_chrome(profile_name)
                             if not (attempt == 2 and is_last_window):
-                                time.sleep(3)
+                                time.sleep(2.5)
                                 driver, wait = launch_mmt_driver(user_data_dir)
                             continue
 
-                        if "Network Problem" in str(e) or "WAF Block" in str(e):
-                            print("🛡️ WAF Firewall Block detected! Engaging CDP purge...", flush=True)
+                        if any(tok in str(e).lower() for tok in ("network problem", "waf block", "unavailable")):
+                            print("🛡️ WAF Firewall Block detected! Engaging CDP purge + retry...", flush=True)
                             clear_browser_data(driver)
-                            time.sleep(2)
+                            if attempt == 1:
+                                time.sleep(4)
+                                continue
+                            consecutive_waf_blocks += 1
                             break
-                        if attempt == 1:
-                            time.sleep(5)
 
-                if success and not is_last_window:
-                    jitter = random.uniform(5.0, 9.0)
+                        if attempt == 1:
+                            time.sleep(4)
+
+                bucket_wall_hit = (
+                    consecutive_waf_blocks >= 1 and slots_scraped_this_run >= MMT_BUCKET_SOFT_THRESHOLD
+                )
+                if not success and managed and (
+                    bucket_wall_hit or consecutive_waf_blocks >= CONSECUTIVE_BLOCK_THRESHOLD
+                ):
+                    cd_sec = get_mmt_cooldown_seconds()
+                    reason = (
+                        f"MMT ~20-25 slot bucket exhausted after {slots_scraped_this_run} slots"
+                        if bucket_wall_hit
+                        else f"MMT WAF persisted ({consecutive_waf_blocks} consecutive blocked slots)"
+                    )
+                    print(
+                        f"🛑 [MMT] {reason}. Resetting profile and yielding slot for {cd_sec // 60}m backoff...",
+                        flush=True,
+                    )
+                    force_close_mmt_driver(driver)
+                    driver = None
+                    kill_stale_mmt_chrome(profile_name)
+                    reset_profile_directory(user_data_dir, label="MMT")
+                    write_pipeline_status(
+                        "COOLDOWN",
+                        cooldown_seconds=cd_sec,
+                        reason=reason,
+                        slots_scraped=slots_scraped_this_run,
+                    )
+                    exit_code = EXIT_COOLDOWN
+                    abort_run = True
+                    break
+
+                if success and not abort_run and not is_last_window:
+                    jitter = random.uniform(3.5, 6.5)
                     print(f"⏳ Cooling down for {round(jitter, 1)}s...", flush=True)
                     time.sleep(jitter)
 
-            if scraped_any_window and not is_last_route:
-                route_jitter = random.uniform(12.0, 18.0)
+            if scraped_any_window and not abort_run and not is_last_route:
+                route_jitter = random.uniform(8.0, 14.0)
                 print(f"\n⏳ Route complete. Cooling down for {round(route_jitter, 1)}s before next route...", flush=True)
                 time.sleep(route_jitter)
 
@@ -619,16 +1028,21 @@ def run_mmt_multi_scraper():
                 force_close_mmt_driver(driver)
                 driver = None
             kill_stale_mmt_chrome(profile_name)
-            time.sleep(1.5)  # Let Windows release mmt_browser_profile file locks
+            time.sleep(1.2)
 
-            if not is_last_route:
-                safety_sleep = random.uniform(15.0, 25.0)
-                print(f"🛡️ Anti-Bot Safety Rest: Pausing for {round(safety_sleep, 1)}s before launching next route session...", flush=True)
+            if not abort_run and not is_last_route:
+                safety_sleep = random.uniform(10.0, 18.0)
+                print(
+                    f"🛡️ Anti-Bot Safety Rest: Pausing for {round(safety_sleep, 1)}s before launching next route session...",
+                    flush=True,
+                )
                 time.sleep(safety_sleep)
 
-    print("\n🎉 MakeMyTrip Batch Scraping Complete!", flush=True)
+    if exit_code == EXIT_OK:
+        write_pipeline_status("DONE", reason="Pass complete", slots_scraped=slots_scraped_this_run)
+        print("\n🎉 MakeMyTrip Batch Scraping Complete!", flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":
-    run_mmt_multi_scraper()
-    os._exit(0)
+    sys.exit(run_mmt_multi_scraper())

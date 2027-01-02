@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import glob
@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 IST = timezone(timedelta(hours=5, minutes=30))
 STREAM_BATCH_SIZE = 1000
+ARCHIVE_MANIFEST_PATH = "archive_manifest.json"
 RAW_FARES_COLUMNS = (
     "id",
     "timestamp",
@@ -38,7 +39,7 @@ _catalog_cache = {
 }
 
 
-def _discover_db_files():
+def _discover_db_files() -> list[str]:
     files = []
     if os.path.exists("airfare_index.db"):
         files.append("airfare_index.db")
@@ -49,7 +50,7 @@ def _discover_db_files():
     return files
 
 
-def _get_db_signature():
+def _get_catalog_signature():
     sig = []
     for path in _discover_db_files():
         try:
@@ -57,95 +58,133 @@ def _get_db_signature():
             sig.append((path, st.st_mtime_ns, st.st_size))
         except OSError:
             continue
+    if os.path.exists(ARCHIVE_MANIFEST_PATH):
+        try:
+            st = os.stat(ARCHIVE_MANIFEST_PATH)
+            sig.append((ARCHIVE_MANIFEST_PATH, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
     return tuple(sig)
 
 
+def _load_cold_manifest_shards(local_db_names: set[str]) -> list[dict]:
+    """Loads cold-archived shard metadata from archive_manifest.json (skips any shard still present locally)."""
+    if not os.path.exists(ARCHIVE_MANIFEST_PATH):
+        return []
+    try:
+        with open(ARCHIVE_MANIFEST_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        cold = []
+        for item in data.get("cold_shards", []):
+            fname = os.path.basename(str(item.get("filename") or ""))
+            if fname and fname not in local_db_names:
+                cold.append(item)
+        return cold
+    except Exception:
+        return []
+
+
 def _open_readonly_conn(db_path: str) -> sqlite3.Connection:
-    """Opens SQLite with strict low-RAM pragmas suitable for Render's 512 MB tier."""
+    """Opens a SINGLE SQLite shard with strict low-RAM pragmas for Render's 512 MB tier."""
     conn = sqlite3.connect(db_path, timeout=30)
     conn.execute("PRAGMA query_only = ON;")
     conn.execute("PRAGMA temp_store = FILE;")
-    conn.execute("PRAGMA cache_size = -1500;")  # ~1.5 MB cap per connection
+    conn.execute("PRAGMA cache_size = -1500;")  # ~1.5 MB cap
     conn.execute("PRAGMA mmap_size = 0;")       # Prevent large DB files from inflating RSS
     return conn
 
 
 def _scan_shards_and_stats():
     """
-    Scans each SQLite shard one at a time (never attaching all DBs simultaneously)
-    to record per-shard (min_ts, max_ts) bounds for query pruning + homepage stats.
+    Scans each SQLite shard sequentially one at a time (never using ATTACH DATABASE,
+    eliminating SQLite's 10-database limit forever) and folds in cold-shard totals
+    from archive_manifest.json so the dashboard always shows exact 1-year totals.
     """
     db_files = _discover_db_files()
+    local_names = {os.path.basename(p) for p in db_files}
     shards = []
-    total_records = 0
+    hot_total_records = 0
     latest_ts = None
 
     for path in db_files:
-        conn = None
         try:
-            conn = _open_readonly_conn(path)
-            row = conn.execute(
-                "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM raw_fares"
-            ).fetchone()
-            cnt = int(row[0] or 0)
-            min_ts, max_ts = row[1], row[2]
-            shards.append(
-                {
-                    "path": path,
-                    "count": cnt,
-                    "min_ts": min_ts,
-                    "max_ts": max_ts,
-                }
-            )
-            total_records += cnt
-            if max_ts and (latest_ts is None or max_ts > latest_ts):
-                latest_ts = max_ts
+            with closing(_open_readonly_conn(path)) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM raw_fares"
+                ).fetchone()
+                cnt = int(row[0] or 0)
+                min_ts, max_ts = row[1], row[2]
+                shards.append(
+                    {
+                        "path": path,
+                        "count": cnt,
+                        "min_ts": min_ts,
+                        "max_ts": max_ts,
+                    }
+                )
+                hot_total_records += cnt
+                if max_ts and (latest_ts is None or max_ts > latest_ts):
+                    latest_ts = max_ts
         except sqlite3.Error:
             continue
-        finally:
-            if conn is not None:
-                conn.close()
+
+    shards.sort(key=lambda s: (s["min_ts"] or "9999-12-31", s["path"]))
+
+    cold_shards = _load_cold_manifest_shards(local_names)
+    cold_total_records = sum(int(c.get("row_count") or 0) for c in cold_shards)
+    for c in cold_shards:
+        c_max = c.get("max_ts")
+        if c_max and (latest_ts is None or c_max > latest_ts):
+            latest_ts = c_max
+
+    total_records = hot_total_records + cold_total_records
 
     if latest_ts:
         date_part = latest_ts.split(" ")[0]
         try:
             dt_obj = datetime.strptime(date_part, "%Y-%m-%d")
             latest_date_str = dt_obj.strftime("%b %d, %Y")
+            latest_date_iso = date_part
             next_date_part = (dt_obj + timedelta(days=1)).strftime("%Y-%m-%d")
 
             today_records = 0
             for shard in shards:
                 if shard["max_ts"] and shard["max_ts"] >= date_part:
-                    conn = None
                     try:
-                        conn = _open_readonly_conn(shard["path"])
-                        c_val = conn.execute(
-                            "SELECT COUNT(*) FROM raw_fares WHERE timestamp >= ? AND timestamp < ?",
-                            (date_part, next_date_part),
-                        ).fetchone()[0]
-                        today_records += int(c_val or 0)
+                        with closing(_open_readonly_conn(shard["path"])) as conn:
+                            c_val = conn.execute(
+                                "SELECT COUNT(*) FROM raw_fares WHERE timestamp >= ? AND timestamp < ?",
+                                (date_part, next_date_part),
+                            ).fetchone()[0]
+                            today_records += int(c_val or 0)
                     except sqlite3.Error:
                         continue
-                    finally:
-                        if conn is not None:
-                            conn.close()
         except ValueError:
-            latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
+            now_ist = datetime.now(IST)
+            latest_date_str = now_ist.strftime("%b %d, %Y")
+            latest_date_iso = now_ist.strftime("%Y-%m-%d")
             today_records = 0
     else:
-        latest_date_str = datetime.now(IST).strftime("%b %d, %Y")
+        now_ist = datetime.now(IST)
+        latest_date_str = now_ist.strftime("%b %d, %Y")
+        latest_date_iso = now_ist.strftime("%Y-%m-%d")
         today_records = 0
 
     stats = {
         "latest_date": latest_date_str,
+        "latest_date_iso": latest_date_iso,
         "total_records": f"{total_records:,}+" if total_records else "0",
         "today_records": f"{today_records:,}+" if today_records else "0",
+        "total_records_int": int(total_records),
+        "today_records_int": int(today_records),
+        "hot_shards": len(shards),
+        "cold_shards": len(cold_shards),
     }
     return shards, stats
 
 
 def _refresh_catalog_single_flight(target_sig):
-    """Single-flight refresh so concurrent requests never launch duplicate full scans."""
+    """Single-flight refresh so concurrent requests never launch duplicate scans."""
     with _catalog_compute_lock:
         with _catalog_lock:
             if (
@@ -166,7 +205,7 @@ def _refresh_catalog_single_flight(target_sig):
 
 def get_shard_catalog(blocking: bool = True):
     """Returns (shards, stats). Non-blocking mode triggers a background refresh if stale."""
-    sig = _get_db_signature()
+    sig = _get_catalog_signature()
     with _catalog_lock:
         if _catalog_cache["shards"] is not None and _catalog_cache["signature"] == sig:
             return _catalog_cache["shards"], _catalog_cache["stats"]
@@ -187,7 +226,7 @@ def get_shard_catalog(blocking: bool = True):
 def select_matching_shards(
     min_ts_bound: Optional[str] = None,
     max_ts_exclusive: Optional[str] = None,
-):
+) -> list[str]:
     """Prunes SQLite shards whose [min_ts, max_ts] range cannot overlap the query window."""
     shards, _ = get_shard_catalog(blocking=True)
     if not shards:
@@ -207,51 +246,8 @@ def select_matching_shards(
     return selected
 
 
-def open_pruned_db(db_paths: list[str]):
-    """
-    Opens ONLY the required shard(s) for a query.
-    When 1 shard matches, queries main.raw_fares directly with zero ATTACH/UNION overhead.
-    """
-    if not db_paths:
-        return None, None
-
-    conn = _open_readonly_conn(db_paths[0])
-    if len(db_paths) == 1:
-        return conn, "main.raw_fares"
-
-    parts = ["SELECT * FROM main.raw_fares"]
-    for idx, db_file in enumerate(db_paths[1:]):
-        alias = f"arc_{idx}"
-        escaped = db_file.replace("'", "''")
-        conn.execute(f"ATTACH DATABASE '{escaped}' AS {alias}")
-        parts.append(f"SELECT * FROM {alias}.raw_fares")
-
-    union_source = f"(SELECT * FROM ({' UNION ALL '.join(parts)})) AS raw_fares"
-    return conn, union_source
-
-
-def query_pruned_db(
-    query: str,
-    args: tuple = (),
-    min_ts_bound: Optional[str] = None,
-    max_ts_exclusive: Optional[str] = None,
-):
-    db_paths = select_matching_shards(min_ts_bound=min_ts_bound, max_ts_exclusive=max_ts_exclusive)
-    if not db_paths:
-        return []
-
-    conn, table_source = open_pruned_db(db_paths)
-    try:
-        conn.row_factory = sqlite3.Row
-        sql = query.replace("raw_fares", table_source)
-        return [dict(row) for row in conn.execute(sql, args).fetchall()]
-    finally:
-        conn.close()
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Pre-warm shard bounds & homepage banner stats in background on boot
     get_shard_catalog(blocking=False)
     yield
 
@@ -840,17 +836,32 @@ else:
             }, 2000); 
         });
 
-        // Hydrate live stats asynchronously if server cache was still warming up on cold start
-        if (document.getElementById('stat-total')?.textContent === 'Syncing...') {
-            fetch('/api/stats')
+        // Silently refresh live stats on cold start & every 5 minutes when tab is visible
+        function refreshLiveStats() {
+            fetch('/api/stats', { cache: 'no-store' })
                 .then(r => r.json())
                 .then(s => {
-                    if (s.total_records) document.getElementById('stat-total').textContent = s.total_records;
-                    if (s.latest_date) document.getElementById('stat-date').textContent = s.latest_date;
-                    if (s.today_records) document.getElementById('stat-today').textContent = s.today_records;
+                    if (s.total_records && document.getElementById('stat-total')) {
+                        document.getElementById('stat-total').textContent = s.total_records;
+                    }
+                    if (s.latest_date && document.getElementById('stat-date')) {
+                        document.getElementById('stat-date').textContent = s.latest_date;
+                    }
+                    if (s.today_records && document.getElementById('stat-today')) {
+                        document.getElementById('stat-today').textContent = s.today_records;
+                    }
                 })
                 .catch(() => {});
         }
+        if (document.getElementById('stat-total')?.textContent === 'Syncing...') {
+            refreshLiveStats();
+        }
+        setInterval(() => {
+            if (!document.hidden) refreshLiveStats();
+        }, 300000);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) refreshLiveStats();
+        });
 
         // Copy Code Functionality
         function copyCode(button) {
@@ -879,7 +890,7 @@ else:
 @app.get("/api/stats", include_in_schema=False)
 def get_stats():
     _, stats = get_shard_catalog(blocking=True)
-    return stats
+    return JSONResponse(content=stats, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -910,19 +921,15 @@ def health_check():
     Lightweight endpoint for UptimeRobot/cron-job.org monitoring.
     Verifies active DB accessibility without attaching archive shards.
     """
-    conn = None
     try:
         db_files = _discover_db_files()
         if not db_files:
             raise FileNotFoundError("No SQLite database file found.")
-        conn = _open_readonly_conn(db_files[0])
-        conn.execute("SELECT 1 FROM raw_fares LIMIT 1").fetchone()
+        with closing(_open_readonly_conn(db_files[0])) as conn:
+            conn.execute("SELECT 1 FROM raw_fares LIMIT 1").fetchone()
         return {"status": "operational", "database": "connected", "environment": "production"}
     except Exception as e:
         return {"status": "degraded", "database": "disconnected", "error": str(e)}
-    finally:
-        if conn is not None:
-            conn.close()
 
 
 @app.head("/health", include_in_schema=False)
@@ -976,17 +983,24 @@ def get_raw_fares(
             }
         )
 
-    conn, table_source = open_pruned_db(db_paths)
-    try:
-        total_records = int(
-            conn.execute(
-                f"SELECT COUNT(*) FROM {table_source} WHERE {where_clause}",
-                filter_params,
-            ).fetchone()[0]
-            or 0
-        )
-    finally:
-        conn.close()
+    # Count sequentially per shard (NEVER attaches >1 DB at a time; zero 10-DB limit)
+    shard_counts: list[tuple[str, int]] = []
+    total_records = 0
+    for db_path in db_paths:
+        try:
+            with closing(_open_readonly_conn(db_path)) as conn:
+                cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM raw_fares WHERE {where_clause}",
+                        filter_params,
+                    ).fetchone()[0]
+                    or 0
+                )
+            if cnt > 0:
+                shard_counts.append((db_path, cnt))
+                total_records += cnt
+        except sqlite3.Error:
+            continue
 
     total_pages = math.ceil(total_records / size) if total_records > 0 else 1
     offset = (page - 1) * size
@@ -1010,50 +1024,61 @@ def get_raw_fares(
             }
         )
 
+    # Pre-compute exact (db_path, shard_offset, shard_limit) slice plan across chronological shards
+    slice_plan: list[tuple[str, int, int]] = []
+    skip_remaining = offset
+    take_remaining = expected_count
+    for db_path, cnt in shard_counts:
+        if take_remaining <= 0:
+            break
+        if skip_remaining >= cnt:
+            skip_remaining -= cnt
+            continue
+        take_here = min(cnt - skip_remaining, take_remaining)
+        slice_plan.append((db_path, skip_remaining, take_here))
+        skip_remaining = 0
+        take_remaining -= take_here
+
     def stream_raw_json():
-        s_conn, s_source = open_pruned_db(db_paths)
-        try:
-            header = (
-                '{"status":"ok","pagination":'
-                + json.dumps(pagination, separators=(",", ":"))
-                + f',"records_count":{expected_count},"data":['
-            )
-            yield header.encode("utf-8")
+        header = (
+            '{"status":"ok","pagination":'
+            + json.dumps(pagination, separators=(",", ":"))
+            + f',"records_count":{expected_count},"data":['
+        )
+        yield header.encode("utf-8")
 
-            sql = f"""
-                SELECT id, timestamp, airline, flight_no as flight_number, route,
-                       advance_window_days, base_fare, taxes_fees, total_fare,
-                       ota_source, departure_time
-                FROM {s_source}
-                WHERE {where_clause}
-                ORDER BY timestamp ASC, id ASC
-                LIMIT ? OFFSET ?
-            """
-            cur = s_conn.execute(sql, filter_params + (size, offset))
+        sql = f"""
+            SELECT id, timestamp, airline, flight_no as flight_number, route,
+                   advance_window_days, base_fare, taxes_fees, total_fare,
+                   ota_source, departure_time
+            FROM raw_fares
+            WHERE {where_clause}
+            ORDER BY timestamp ASC, id ASC
+            LIMIT ? OFFSET ?
+        """
 
-            first_item = True
-            while True:
-                batch = cur.fetchmany(STREAM_BATCH_SIZE)
-                if not batch:
-                    break
+        first_item = True
+        for db_path, shard_offset, shard_limit in slice_plan:
+            with closing(_open_readonly_conn(db_path)) as s_conn:
+                cur = s_conn.execute(sql, filter_params + (shard_limit, shard_offset))
+                while True:
+                    batch = cur.fetchmany(STREAM_BATCH_SIZE)
+                    if not batch:
+                        break
+                    parts = []
+                    for row in batch:
+                        serialized = json.dumps(
+                            dict(zip(RAW_FARES_COLUMNS, row)),
+                            separators=(",", ":"),
+                        )
+                        if first_item:
+                            parts.append(serialized)
+                            first_item = False
+                        else:
+                            parts.append("," + serialized)
+                    yield "".join(parts).encode("utf-8")
 
-                parts = []
-                for row in batch:
-                    serialized = json.dumps(
-                        dict(zip(RAW_FARES_COLUMNS, row)),
-                        separators=(",", ":"),
-                    )
-                    if first_item:
-                        parts.append(serialized)
-                        first_item = False
-                    else:
-                        parts.append("," + serialized)
-
-                yield "".join(parts).encode("utf-8")
-
-            yield b"]}"
-        finally:
-            s_conn.close()
+        yield b"]}"
 
     return StreamingResponse(stream_raw_json(), media_type="application/json")
 
@@ -1064,31 +1089,90 @@ def compare_fares(
     window: int = Query(..., example=7),
 ):
     cutoff_ts = (datetime.now(IST) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    q = """SELECT ota_source, MIN(total_fare) as absolute_lowest_fare, ROUND(AVG(total_fare), 2) as average_fare, COUNT(total_fare) as inventory_count
+    db_paths = select_matching_shards(min_ts_bound=cutoff_ts)
+
+    merged: dict[str, dict] = {}
+    q = """SELECT ota_source, MIN(total_fare), SUM(total_fare), COUNT(total_fare)
            FROM raw_fares
            WHERE route = ? AND advance_window_days = ?
            AND timestamp >= ?
            AND total_fare IS NOT NULL
-           GROUP BY ota_source
-           ORDER BY absolute_lowest_fare ASC"""
+           GROUP BY ota_source"""
+
+    for db_path in db_paths:
+        try:
+            with closing(_open_readonly_conn(db_path)) as conn:
+                for src, min_f, sum_f, cnt in conn.execute(q, (route, window, cutoff_ts)).fetchall():
+                    if not cnt:
+                        continue
+                    if src not in merged:
+                        merged[src] = {"min": float(min_f), "sum": float(sum_f), "cnt": int(cnt)}
+                    else:
+                        merged[src]["min"] = min(merged[src]["min"], float(min_f))
+                        merged[src]["sum"] += float(sum_f)
+                        merged[src]["cnt"] += int(cnt)
+        except sqlite3.Error:
+            continue
+
+    comparisons = sorted(
+        [
+            {
+                "ota_source": src,
+                "absolute_lowest_fare": round(v["min"], 2),
+                "average_fare": round(v["sum"] / v["cnt"], 2),
+                "inventory_count": v["cnt"],
+            }
+            for src, v in merged.items()
+        ],
+        key=lambda x: x["absolute_lowest_fare"],
+    )
     return {
         "status": "ok",
         "route": route,
         "window": window,
-        "comparisons": query_pruned_db(q, (route, window, cutoff_ts), min_ts_bound=cutoff_ts),
+        "comparisons": comparisons,
     }
 
 
 @app.get("/api/fares/matrix")
 def fare_matrix():
     cutoff_ts = (datetime.now(IST) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    q = """SELECT route, advance_window_days as window, MIN(total_fare) as cheapest_available_fare, ROUND(AVG(total_fare), 2) as market_average_fare, COUNT(total_fare) as total_competitive_options
+    db_paths = select_matching_shards(min_ts_bound=cutoff_ts)
+
+    merged: dict[tuple[str, int], dict] = {}
+    q = """SELECT route, advance_window_days, MIN(total_fare), SUM(total_fare), COUNT(total_fare)
            FROM raw_fares
            WHERE timestamp >= ?
            AND total_fare IS NOT NULL
-           GROUP BY route, advance_window_days
-           ORDER BY route ASC, window ASC"""
+           GROUP BY route, advance_window_days"""
+
+    for db_path in db_paths:
+        try:
+            with closing(_open_readonly_conn(db_path)) as conn:
+                for rt, win, min_f, sum_f, cnt in conn.execute(q, (cutoff_ts,)).fetchall():
+                    if not cnt:
+                        continue
+                    key = (str(rt), int(win))
+                    if key not in merged:
+                        merged[key] = {"min": float(min_f), "sum": float(sum_f), "cnt": int(cnt)}
+                    else:
+                        merged[key]["min"] = min(merged[key]["min"], float(min_f))
+                        merged[key]["sum"] += float(sum_f)
+                        merged[key]["cnt"] += int(cnt)
+        except sqlite3.Error:
+            continue
+
+    matrix = [
+        {
+            "route": rt,
+            "window": win,
+            "cheapest_available_fare": round(v["min"], 2),
+            "market_average_fare": round(v["sum"] / v["cnt"], 2),
+            "total_competitive_options": v["cnt"],
+        }
+        for (rt, win), v in sorted(merged.items())
+    ]
     return {
         "status": "ok",
-        "matrix": query_pruned_db(q, (cutoff_ts,), min_ts_bound=cutoff_ts),
+        "matrix": matrix,
     }

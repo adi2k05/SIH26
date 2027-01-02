@@ -1,6 +1,5 @@
 # ============================================================
-# AirFareX / SIH26 — Local Scraper Environment Requirements
-# Keep Render's requirements.txt separate (FastAPI / Uvicorn).
+# SIH26 — Local Scraper Environment Requirements
 # ============================================================
 
 # Core Browser Automation & Anti-Bot Stealth
@@ -10,9 +9,15 @@ patchright>=1.45.0
 selenium>=4.20.0
 undetected-chromedriver>=3.5.5
 
-# Required by undetected-chromedriver on Python 3.12+ (distutils replacement)
+# Required by undetected-chromedriver on Python 3.12+
 setuptools>=69.0.0
 packaging>=24.0
+
+# macOS SSL Root Certificates 
+certifi>=2024.0.0
+
+# Optional: Cloudflare R2 Cold-Shard Offloading 
+boto3>=1.34.0
 
 # HTTP, HTML Parsing & Local DB / Utility Helpers
 requests>=2.31.0

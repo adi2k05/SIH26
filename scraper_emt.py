@@ -1,237 +1,378 @@
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
-from datetime import datetime, timedelta, timezone
-import sqlite3
-import re
-import time
-import os
 
-IST = timezone(timedelta(hours=5, minutes=30))
+from scraper_utils import (
+    ADVANCE_WINDOWS,
+    EXIT_OK,
+    EXIT_YIELDED,
+    IST,
+    KNOWN_CARRIER_PREFIXES_REGEX,
+    TOP_20_ROUTES,
+    has_alternate_airport,
+    has_any_pending_slots,
+    human_settle,
+    infer_airline_from_flight_no,
+    install_winerror6_hooks,
+    is_already_scraped,
+    parse_inr_prices,
+    save_fare_rows,
+    save_null_slot,
+    setup_scraper_logging,
+    should_yield,
+    wait_until_condition,
+    write_pipeline_status,
+)
+
+SOURCE_NAME = "EaseMyTrip"
+
+CITY_MAP = {
+    "DEL": "Delhi",
+    "BOM": "Mumbai",
+    "BLR": "Bengaluru",
+    "HYD": "Hyderabad",
+    "CCU": "Kolkata",
+    "GOI": "Goa",
+    "MAA": "Chennai",
+    "AMD": "Ahmedabad",
+}
+
+NO_FLIGHTS_PHRASES = (
+    "no flight found",
+    "no flights found",
+    "no flights available",
+    "sorry, no flight",
+    "we couldn't find any flight",
+)
+
+CARD_SELECTOR = ".main-bo-lis, .fltResult, div[id^='divFlightResult'], .flight-card"
+CARRIER_FLIGHT_RE = re.compile(rf"\b({KNOWN_CARRIER_PREFIXES_REGEX})[-\s]?(\d{{2,4}})\b", re.IGNORECASE)
 
 
-def ensure_raw_fares_table(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS raw_fares (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            airline TEXT, route TEXT, advance_window_days INTEGER,
-            base_fare REAL, taxes_fees REAL, total_fare REAL,
-            ota_source TEXT, departure_time TEXT, flight_no TEXT
-        )
-    """)
+def ensure_live_browser(p, browser, context, is_headless: bool):
+    """Returns a healthy (browser, context) pair, relaunching if Chromium disconnected."""
+    try:
+        if browser is not None and browser.is_connected() and context is not None:
+            return browser, context
+    except Exception:
+        pass
+    try:
+        if browser is not None:
+            browser.close()
+    except Exception:
+        pass
+    print("🔄 [EMT] Browser disconnected/closed. Relaunching fresh browser...", flush=True)
+    browser = p.chromium.launch(
+        headless=is_headless,
+        args=["--disable-blink-features=AutomationControlled"],
+    )
+    context = browser.new_context(viewport={"width": 1920, "height": 1080})
+    return browser, context
 
 
-def is_already_scraped(route, window, source):
-    if os.environ.get("FORCE_RESCRAPE") == "1":
-        return False
-    if not os.path.exists('airfare_index.db'):
-        return False
-    with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-        c = conn.cursor()
+def is_no_flights_text(body_text: str) -> bool:
+    lower = (body_text or "").lower()
+    return any(p in lower for p in NO_FLIGHTS_PHRASES)
+
+
+def filter_and_normalize_emt_flights(
+    extracted_flights: list[dict],
+    origin: str,
+    dest: str,
+) -> list[dict]:
+    """
+    Validates origin/dest & alternate airports, normalizes multi-leg flight numbers,
+    fixes junk airline fallbacks via carrier prefix, and deduplicates to lowest fare.
+    """
+    origin_code, dest_code = origin.upper(), dest.upper()
+    origin_city = CITY_MAP.get(origin_code, origin_code).lower()
+    dest_city = CITY_MAP.get(dest_code, dest_code).lower()
+
+    unique: dict[tuple[str, str], dict] = {}
+    for f in extracted_flights or []:
+        raw_txt = f.get("card_text") or ""
+        if has_alternate_airport(raw_txt, origin_code, dest_code):
+            continue
+
+        upper_txt = raw_txt.upper()
+        lower_txt = raw_txt.lower()
+
+        has_origin = bool(re.search(rf"\b{re.escape(origin_code)}\b", upper_txt)) or (origin_city in lower_txt)
+        has_dest = bool(re.search(rf"\b{re.escape(dest_code)}\b", upper_txt)) or (dest_city in lower_txt)
+        if not (has_origin and has_dest):
+            continue
+
+        # Validate fare (use JS numeric fare if sane, else re-parse with safe INR regex)
+        fare = f.get("fare")
         try:
-            c.execute("""
-                SELECT COUNT(*) FROM raw_fares 
-                WHERE route = ? AND advance_window_days = ? AND ota_source = ? 
-                AND date(timestamp) = date(datetime('now', '+5 hours', '+30 minutes'))
-            """, (route, window, source))
-            return c.fetchone()[0] > 0
-        except sqlite3.OperationalError:
-            return False
+            fare = float(fare)
+        except (TypeError, ValueError):
+            fare = 0.0
+        if not (1500 < fare < 75000):
+            parsed_prices = parse_inr_prices(raw_txt, min_fare=1500.0, max_fare=75000.0)
+            if not parsed_prices:
+                continue
+            fare = min(parsed_prices)
+
+        # Extract ALL carrier flight numbers (preserves connecting legs as 6E-101/6E-202)
+        fn_source = f"{f.get('flight_no') or ''}\n{raw_txt}"
+        fn_matches = CARRIER_FLIGHT_RE.findall(fn_source)
+        if not fn_matches:
+            continue
+
+        norm_nums = []
+        for prefix, num in fn_matches:
+            fn = f"{prefix.upper()}-{num}"
+            if fn not in norm_nums:
+                norm_nums.append(fn)
+        flight_no = "/".join(norm_nums)
+
+        dep_time = (f.get("departure_time") or "").strip()
+        if not re.match(r"^\d{2}:\d{2}$", dep_time):
+            times = re.findall(r"\b\d{2}:\d{2}\b", raw_txt)
+            dep_time = times[0] if times else ""
+        if not dep_time:
+            continue
+
+        airline = re.sub(r"Operated by|Partner", "", str(f.get("airline") or ""), flags=re.IGNORECASE).strip()
+        if not airline or any(bad in airline.lower() for bad in ("unknown", "partner", "easemytrip")):
+            airline = infer_airline_from_flight_no(flight_no, fallback="EaseMyTrip")
+
+        key = (flight_no, dep_time)
+        if key not in unique or fare < unique[key]["fare"]:
+            unique[key] = {
+                "airline": airline,
+                "flight_no": flight_no,
+                "departure_time": dep_time,
+                "fare": fare,
+            }
+
+    return list(unique.values())
 
 
-def run_emt_scraper():
-    advance_windows = [1, 7, 15, 30, 45]
-    top_20_routes = [
-        "DEL-BOM", "BOM-DEL", "DEL-BLR", "BLR-DEL",
-        "BOM-BLR", "BLR-BOM", "DEL-HYD", "HYD-DEL",
-        "DEL-CCU", "CCU-DEL", "DEL-GOI", "BOM-GOI",
-        "DEL-MAA", "MAA-DEL", "BOM-MAA", "MAA-BOM",
-        "BLR-HYD", "HYD-BLR", "DEL-AMD", "AMD-DEL"
-    ]
+def run_emt_scraper() -> int:
+    install_winerror6_hooks()
+    setup_scraper_logging()
 
-    city_map = {
-        "DEL": "Delhi", "BOM": "Mumbai", "BLR": "Bengaluru",
-        "HYD": "Hyderabad", "CCU": "Kolkata", "GOI": "Goa",
-        "MAA": "Chennai", "AMD": "Ahmedabad"
-    }
+    if not has_any_pending_slots(SOURCE_NAME, TOP_20_ROUTES, ADVANCE_WINDOWS):
+        print(f"⏩ {SOURCE_NAME}: All 100/100 slots already collected today. Skipping browser launch.", flush=True)
+        write_pipeline_status("DONE", reason="All slots already collected today", slots_scraped=0)
+        return EXIT_OK
 
-    print("Launching EaseMyTrip Multi-Route Scraper (Full Lazy-Load Scroll & All Flights)...", flush=True)
+    print("Launching EaseMyTrip Multi-Route Scraper (Dynamic Waits + Strict Hygiene + Cooperative Yield)...", flush=True)
+
+    slots_scraped_this_run = 0
+    exit_code = EXIT_OK
+    abort_run = False
+    is_headless = os.environ.get("HEADLESS_MODE") == "1"
 
     with Stealth().use_sync(sync_playwright()) as p:
-        browser = p.chromium.launch(headless=False, args=["--disable-blink-features=AutomationControlled"])
+        browser = p.chromium.launch(
+            headless=is_headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         context = browser.new_context(viewport={"width": 1920, "height": 1080})
 
-        for route_idx, route in enumerate(top_20_routes):
-            origin, dest = route.split("-")
-            is_last_route = (route_idx == len(top_20_routes) - 1)
-
-            # Map codes to lowercase city names for Python strict validation
-            origin_code, dest_code = origin.lower(), dest.lower()
-            origin_city, dest_city = city_map[origin].lower(), city_map[dest].lower()
-
-            for win_idx, window in enumerate(advance_windows):
-                is_last_slot = is_last_route and (win_idx == len(advance_windows) - 1)
-
-                if is_already_scraped(route, window, "EaseMyTrip"):
-                    print(f"⏩ EMT: {route} | T+{window} already collected today. Skipping.", flush=True)
-                    continue
-
-                future_date_obj = datetime.now(IST) + timedelta(days=window)
-                date_str = future_date_obj.strftime("%d/%m/%Y")
-                print(f"\n--- EaseMyTrip Scraping: {route} | T+{window} Days ({date_str}) ---", flush=True)
-
-                for attempt in range(1, 3):
-                    page = context.new_page()
-                    try:
-                        url = f"https://flight.easemytrip.com/FlightList/Index?srch={origin}-{city_map[origin]}-India|{dest}-{city_map[dest]}-India|{date_str}&px=1-0-0&cbn=0&ar=undefined&isSplit=false&isOneway=true&isFreeFlight=false"
-
-                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-
-                        # Wait specifically for the flight list container to render
-                        page.wait_for_selector(".main-bo-lis, .fltResult, div[id^='divFlightResult'], .flight-card", timeout=40000)
-
-                        # --- DYNAMIC SCROLL LOOP TO TRIGGER ALL LAZY-LOADED FLIGHTS ---
-                        print("Scrolling to load all lazy-rendered flight cards...", flush=True)
-                        last_height = page.evaluate("document.body.scrollHeight")
-                        for _ in range(25):
-                            page.evaluate("window.scrollBy(0, 1000);")
-                            page.wait_for_timeout(1000)
-                            new_height = page.evaluate("document.body.scrollHeight")
-                            if new_height == last_height:
-                                break
-                            last_height = new_height
-
-                        # --- UPDATED JS EXTRACTION: Airline, Fare, Flight No, Time & Raw Text ---
-                        js_extract = """() => {
-                            let records = [];
-                            let cards = document.querySelectorAll('.main-bo-lis, .fltResult, div[id^="divFlightResult"], .flight-card');
-                            
-                            cards.forEach(card => {
-                                let cardText = card.innerText || "";
-
-                                // 1. Extract Airline
-                                let airlineEl = card.querySelector('.tx-thme, .air-line-name, span.txt-r4, .airline-name');
-                                let rawAirline = airlineEl ? airlineEl.innerText.trim() : "Unknown Airline";
-                                let actualAirline = rawAirline.replace(/Operated by|Partner/gi, '').trim();
-                                if (!actualAirline) actualAirline = "EaseMyTrip Partner";
-
-                                // 2. Extract Price
-                                let priceEl = card.querySelector('.txt-r6, .txt-r6-n, .price');
-                                let cleanNum = 0;
-                                if (priceEl && priceEl.innerText) {
-                                    cleanNum = parseInt(priceEl.innerText.replace(/[^0-9]/g, ''));
-                                } else {
-                                    let pMatch = cardText.match(/[₹|Rs]\\s*([\\d,]+)/);
-                                    if (pMatch) cleanNum = parseInt(pMatch[1].replace(/,/g, ''));
-                                }
-                                if (isNaN(cleanNum) || cleanNum < 1500) return;
-
-                                // 3. Extract Flight Number
-                                let flightEl = card.querySelector('.txt-r5');
-                                let flightNo = "Unknown";
-                                if (flightEl && flightEl.innerText) {
-                                    flightNo = flightEl.innerText.replace(/\\s+/g, ' ').replace('\\n', '').trim();
-                                } else {
-                                    let fMatch = cardText.match(/([A-Z0-9]{2})[-\\s]?(\\d{3,4})/i);
-                                    if (fMatch) flightNo = fMatch[1].toUpperCase() + "-" + fMatch[2];
-                                }
-
-                                // 4. Extract Departure Time
-                                let depTime = "Unknown";
-                                let timeMatches = cardText.match(/\\b(\\d{2}:\\d{2})\\b/g);
-                                if (timeMatches && timeMatches.length > 0) {
-                                    depTime = timeMatches[0];
-                                }
-
-                                records.push({
-                                    airline: actualAirline,
-                                    flight_no: flightNo,
-                                    departure_time: depTime,
-                                    fare: cleanNum,
-                                    card_text: cardText 
-                                });
-                            });
-                            
-                            // Deduplicate based on flight number and departure time
-                            let unique = {};
-                            records.forEach(f => {
-                                let key = f.flight_no + "_" + f.departure_time;
-                                if (!unique[key] || f.fare < unique[key].fare) {
-                                    unique[key] = f;
-                                }
-                            });
-                            return Object.values(unique);
-                        }"""
-
-                        extracted_flights = page.evaluate(js_extract)
-
-                        # --- PYTHON POST-SCRAPE FILTERING (Strict City Verification) ---
-                        valid_flights = []
-                        bad_airports = ["navi mumbai", "(nmi)", "nmi", "ghaziabad", "hindon", "(hdo)", "hdo"]
-
-                        if extracted_flights:
-                            for f in extracted_flights:
-                                raw_txt = f.get("card_text", "").lower()
-
-                                # 1. Reject if alternate airport detected
-                                if any(bad in raw_txt for bad in bad_airports):
-                                    continue
-
-                                # 2. Verify Origin & Destination
-                                has_origin = origin_code in raw_txt or origin_city in raw_txt
-                                has_dest = dest_code in raw_txt or dest_city in raw_txt
-
-                                # 3. Fare threshold check
-                                if has_origin and has_dest and 1500 < f['fare'] < 75000:
-                                    valid_flights.append(f)
-
-                        # --- DATABASE INSERTION ---
-                        if valid_flights:
-                            with sqlite3.connect('airfare_index.db', timeout=30) as conn:
-                                ensure_raw_fares_table(conn)
-                                conn.executemany('''
-                                    INSERT INTO raw_fares (timestamp, airline, route, advance_window_days, base_fare, taxes_fees, total_fare, ota_source, departure_time, flight_no)
-                                    VALUES (datetime('now', '+5 hours', '+30 minutes'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                ''', [(
-                                    flight['airline'],
-                                    route,
-                                    window,
-                                    round(flight['fare'] * 0.85, 2),
-                                    round(flight['fare'] * 0.15, 2),
-                                    flight['fare'],
-                                    "EaseMyTrip",
-                                    flight['departure_time'],
-                                    flight['flight_no']
-                                ) for flight in valid_flights])
-                                conn.commit()
-
-                            print(f"✅ Saved {len(valid_flights)} records (Attempt {attempt}).", flush=True)
-                            try:
-                                page.close()
-                            except Exception:
-                                pass
-                            break
-                        else:
-                            raise Exception("Zero valid flights extracted from DOM.")
-
-                    except Exception as e:
-                        print(f"⚠️ EMT Attempt {attempt} failed: {e}", flush=True)
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-                        if attempt == 1:
-                            time.sleep(5)
-
-                if not is_last_slot:
-                    time.sleep(2)
-
         try:
-            browser.close()
-        except Exception:
-            pass
+            for route_idx, route in enumerate(TOP_20_ROUTES):
+                if abort_run:
+                    break
+                origin, dest = route.split("-")
+                is_last_route = (route_idx == len(TOP_20_ROUTES) - 1)
+
+                for win_idx, window in enumerate(ADVANCE_WINDOWS):
+                    if abort_run:
+                        break
+                    is_last_slot = is_last_route and (win_idx == len(ADVANCE_WINDOWS) - 1)
+
+                    # Cooperative yield check strictly between slots (after DB commit)
+                    if should_yield():
+                        print("🤝 [EMT] Cooperative yield requested by orchestrator. Closing cleanly...", flush=True)
+                        write_pipeline_status(
+                            "YIELDED",
+                            reason="Cooperative yield requested by orchestrator",
+                            slots_scraped=slots_scraped_this_run,
+                        )
+                        exit_code = EXIT_YIELDED
+                        abort_run = True
+                        break
+
+                    if is_already_scraped(route, window, SOURCE_NAME):
+                        print(f"⏩ EMT: {route} | T+{window} already collected today. Skipping.", flush=True)
+                        continue
+
+                    future_date_obj = datetime.now(IST) + timedelta(days=window)
+                    date_str = future_date_obj.strftime("%d/%m/%Y")
+                    print(f"\n--- EaseMyTrip Scraping: {route} | T+{window} Days ({date_str}) ---", flush=True)
+
+                    for attempt in range(1, 3):
+                        page = None
+                        try:
+                            browser, context = ensure_live_browser(p, browser, context, is_headless)
+                            page = context.new_page()
+
+                            url = (
+                                f"https://flight.easemytrip.com/FlightList/Index?"
+                                f"srch={origin}-{CITY_MAP[origin]}-India|{dest}-{CITY_MAP[dest]}-India|{date_str}"
+                                f"&px=1-0-0&cbn=0&ar=undefined&isSplit=false&isOneway=true&isFreeFlight=false"
+                            )
+                            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+
+                            # Dynamic wait: resolves immediately on flight cards OR no-flights message
+                            render_state = {"state": None}
+
+                            def _check_loaded():
+                                if page.locator(CARD_SELECTOR).count() > 0:
+                                    render_state["state"] = "CARDS"
+                                    return True
+                                txt = page.evaluate("() => document.body ? document.body.innerText : ''")
+                                if is_no_flights_text(txt):
+                                    render_state["state"] = "EMPTY"
+                                    return True
+                                return False
+
+                            if not wait_until_condition(page, _check_loaded, timeout_ms=40000, poll_ms=350):
+                                raise Exception("Timeout waiting for EaseMyTrip flight list to render.")
+
+                            if render_state["state"] == "EMPTY":
+                                print(f"ℹ️ EaseMyTrip returned no flights for {route} T+{window}. Logging NULL.", flush=True)
+                                save_null_slot("EaseMyTrip", route, window, SOURCE_NAME)
+                                slots_scraped_this_run += 1
+                                break
+
+                            human_settle(page, 250, 450)
+
+                            # --- DYNAMIC SCROLL LOOP (resolves early when height grows, tolerates 2 pauses) ---
+                            print("Scrolling to load all lazy-rendered flight cards...", flush=True)
+                            last_height = page.evaluate("document.body.scrollHeight")
+                            last_count = page.locator(CARD_SELECTOR).count()
+                            stagnant_scrolls = 0
+
+                            for _ in range(30):
+                                page.evaluate("window.scrollBy(0, 1200);")
+                                grew = wait_until_condition(
+                                    page,
+                                    lambda lh=last_height, lc=last_count: (
+                                        page.evaluate("document.body.scrollHeight") > lh
+                                        or page.locator(CARD_SELECTOR).count() > lc
+                                    ),
+                                    timeout_ms=900,
+                                    poll_ms=180,
+                                )
+                                new_height = page.evaluate("document.body.scrollHeight")
+                                new_count = page.locator(CARD_SELECTOR).count()
+                                if grew or new_height > last_height or new_count > last_count:
+                                    last_height = new_height
+                                    last_count = new_count
+                                    stagnant_scrolls = 0
+                                else:
+                                    stagnant_scrolls += 1
+                                    if stagnant_scrolls >= 2:
+                                        break
+
+                            js_extract = """() => {
+                                let records = [];
+                                let cards = document.querySelectorAll('.main-bo-lis, .fltResult, div[id^="divFlightResult"], .flight-card');
+
+                                cards.forEach(card => {
+                                    let cardText = card.innerText || "";
+                                    if (cardText.length < 20) return;
+
+                                    let airlineEl = card.querySelector('.tx-thme, .air-line-name, span.txt-r4, .airline-name');
+                                    let rawAirline = airlineEl ? airlineEl.innerText.trim() : "";
+
+                                    let priceEl = card.querySelector('.txt-r6, .txt-r6-n, .price');
+                                    let cleanNum = 0;
+                                    if (priceEl && priceEl.innerText) {
+                                        let m = priceEl.innerText.match(/([\\d,]+)/);
+                                        if (m) cleanNum = parseInt(m[1].replace(/,/g, ''), 10);
+                                    }
+                                    if (!cleanNum || isNaN(cleanNum) || cleanNum < 1500) {
+                                        let pMatches = Array.from(cardText.matchAll(/(?:₹|Rs\\.?|INR)\\s*([\\d,]+)/gi))
+                                            .map(m => parseInt(m[1].replace(/,/g, ''), 10))
+                                            .filter(v => !isNaN(v) && v > 1500 && v < 75000);
+                                        if (pMatches.length > 0) cleanNum = Math.min(...pMatches);
+                                    }
+                                    if (isNaN(cleanNum) || cleanNum < 1500) return;
+
+                                    let flightEl = card.querySelector('.txt-r5');
+                                    let flightNo = flightEl && flightEl.innerText
+                                        ? flightEl.innerText.replace(/\\s+/g, ' ').trim()
+                                        : "";
+
+                                    let depTime = "";
+                                    let timeMatches = cardText.match(/\\b(\\d{2}:\\d{2})\\b/g);
+                                    if (timeMatches && timeMatches.length > 0) {
+                                        depTime = timeMatches[0];
+                                    }
+
+                                    records.push({
+                                        airline: rawAirline,
+                                        flight_no: flightNo,
+                                        departure_time: depTime,
+                                        fare: cleanNum,
+                                        card_text: cardText
+                                    });
+                                });
+                                return records;
+                            }"""
+
+                            extracted_flights = page.evaluate(js_extract)
+                            valid_flights = filter_and_normalize_emt_flights(extracted_flights, origin, dest)
+
+                            if valid_flights:
+                                rows = [
+                                    (
+                                        fl["airline"],
+                                        route,
+                                        window,
+                                        round(fl["fare"] * 0.85, 2),
+                                        round(fl["fare"] * 0.15, 2),
+                                        fl["fare"],
+                                        SOURCE_NAME,
+                                        fl["departure_time"],
+                                        fl["flight_no"],
+                                    )
+                                    for fl in valid_flights
+                                ]
+                                save_fare_rows(rows)
+                                print(f"✅ Saved {len(valid_flights)} records (Attempt {attempt}).", flush=True)
+                                slots_scraped_this_run += 1
+                                break
+                            else:
+                                raise Exception("Zero valid flights extracted from DOM.")
+
+                        except Exception as e:
+                            print(f"⚠️ EMT Attempt {attempt} failed: {e}", flush=True)
+                            browser, context = ensure_live_browser(p, browser, context, is_headless)
+                            if attempt == 1:
+                                time.sleep(4)
+                        finally:
+                            if page is not None:
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+
+                    if not abort_run and not is_last_slot:
+                        time.sleep(1.5)
+        finally:
+            try:
+                if browser is not None:
+                    browser.close()
+            except Exception:
+                pass
+
+    if exit_code == EXIT_OK:
+        write_pipeline_status("DONE", reason="Pass complete", slots_scraped=slots_scraped_this_run)
         print("\n🎉 EaseMyTrip Scraping Complete!", flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":
-    run_emt_scraper()
+    sys.exit(run_emt_scraper())

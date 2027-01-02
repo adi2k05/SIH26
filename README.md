@@ -1,117 +1,111 @@
-# SIH26 - AirfareX Data Pipeline
+# SIH26 — AirFareX Data Pipeline & API
 
-An enterprise-grade, Python-based data pipeline and analytics engine for aggregating airline fare data across multiple Indian OTAs and direct carrier platforms. Developed for the Smart India Hackathon (SIH26), this project implements high-stealth web scraping to bypass advanced WAFs (Web Application Firewalls) and stores the data in a unified SQLite architecture for macroeconomic price indexing and machine learning analysis.
+A cross-platform (Windows, macOS, Linux), zero-touch airfare scraping pipeline and streaming FastAPI backend built for **SIH26056 (MoSPI Real-Time Airfare Price Index — APIx)**. It collects domestic fares across 10 Indian OTAs and direct airline portals over 20 high-density DGCA corridors (`T+1`, `T+7`, `T+15`, `T+30`, `T+45`), stores them in a sharded SQLite architecture, and feeds the downstream `AirFareX` analytics dashboard.
 
-### API DASHBOARD : https://airfarex-api.onrender.com/
+### Live API & Developer Docs: https://airfarex-api.onrender.com/
 
-## 📋 Overview
+---
 
-AirfareX is designed to collect, clean, and index real-time airline fare information to track market inflation, establish route price floors, and monitor platform pricing parity. The pipeline currently supports high-density Indian domestic corridors (e.g., DEL-BOM, BLR-DEL) with predictive scraping up to T+45 days in advance.
+## 📋 Active Sources (10 Platforms · 1,000 Daily Slots)
 
-**Supported Platforms:**
+| Priority | Source                   | Script                       | Engine                                         |
+| :------- | :----------------------- | :--------------------------- | :--------------------------------------------- |
+| **P1**   | Cleartrip                | `scraper_ct.py`              | Playwright (Chrome)                            |
+| **P1**   | MakeMyTrip               | `scraper_mmt.py`             | `undetected_chromedriver` (auto version-match) |
+| **P1**   | Air India Direct         | `scraper_airindia_new.py`    | Patchright                                     |
+| **P1**   | Air India Express Direct | `scraper_airindiaexp_new.py` | Patchright                                     |
+| **P2**   | IndiGo Direct            | `scraper_indigo.py`          | Playwright (Chrome)                            |
+| **P3**   | Yatra                    | `scraper_yatra.py`           | Playwright + Stealth (Chrome)                  |
+| **P3**   | Ixigo                    | `scraper_ixigo.py`           | Playwright + Stealth                           |
+| **P4**   | EaseMyTrip               | `scraper_emt.py`             | Playwright + Stealth                           |
+| **P4**   | Goibibo                  | `scraper_goibibo.py`         | Playwright (Chrome)                            |
+| **P4**   | Akasa Direct             | `scraper_akasa.py`           | Playwright (Chrome, Headless)                  |
 
-- **MakeMyTrip (MMT)** (`scraper_mmt.py`)
+_(Legacy/inactive: `scraper_spicejet.py`)_
 
-- **Goibibo** (`scraper_goibibo.py`)
-
-- **Indigo** (`scraper_indigo.py`)
-
-- **Air India Express** (`scraper_airindia_express.py`)
-
-- **Akasa Air** (`scraper_akasa.py`)
-
-- **Air India** (`scraper_airinda.py`)
-
-- **EaseMyTrip (EMT)** (`scraper_emt.py`)
-
-- **Yatra** (`scraper_yatra.py`)
-
-- **SpiceJet** (`scraper_spicejet.py`)
-
-- **ClearTrip (CT)** (`scraper_ct.py`)
-
-- **Ixigo** (`scraper_ixigo.py`)
+---
 
 ## ✨ Key Features
 
-- **Enterprise-Grade WAF Bypass (Akamai/DataDome):** Utilizes `patchright` (Chromium) and `undetected_chromedriver` to mask TLS signatures. Implements humanized mouse trajectory simulations, randomized intercept clicks during skeleton loading phases, CDP (Chrome DevTools Protocol) session purging, and hard-process hardware shedding to bypass stringent rate limits ("Take a Break" blocks).
+- **Unified Priority-Queue Scheduler (`AUTOMATED_PIPELINE.py`):** Caps total concurrent browsers (default `3`), starts multi-cooldown sources first (P1 → P4), releases browser slots immediately during rate-limit cooldowns, and uses cooperative between-slot preemption so cooled-down P1 scrapers reclaim slots cleanly right after a SQLite commit.
+- **Cross-Platform Overnight Safety:** Windows keep-awake (`SetThreadExecutionState`) and macOS keep-awake (`caffeinate`), single-instance `pipeline.lock`, daily per-source logs (`logs/YYYY-MM-DD/`), and an automatic `07:30 IST` morning cutoff for overnight runs.
+- **Zero-Data-Loss DB Maintenance:** Automatic WAL-to-`DELETE` flush on exit, non-destructive B-Tree indexes, and **4-Gate Auto-Sharding** (`>= 80 MB`) with local backup, 5-metric math verification, optional Cloudflare R2 `.db.gz` cold archival, and `archive_manifest.json` tracking.
+- **Strict Git Gate & Zero-Touch Publishing:** Blocks `git push` if _any_ non-`.db` file is modified/untracked, polls Render's `/api/stats` until the exact new row count is live, dispatches `AirFareX`'s `daily_pipeline.yml` GitHub Action, and sends a Telegram morning summary.
+- **Low-RAM Streaming API (`api_service.py`):** Built for Render's 512 MB free tier—sequential per-shard querying (no 10-DB `ATTACH` limit), `StreamingResponse` for `/api/fares/raw`, date-range shard pruning, and live auto-refreshing stats.
 
-- **Robust DOM Extraction:** Adapts to heavily obfuscated DOM class names (e.g., Goibibo) using regex-based text block parsing and fallback extraction layers to ensure zero data loss.
-
-- **Intelligent Data Collection:** Employs a multi-tier execution strategy—Primary Extraction, Fallback Single-Reloads, and full Hard Resets—managed through a checkpoint system to avoid redundant scraping.
-
-- **Advanced Analytics API (FastAPI):** Features a highly interactive, animated developer dashboard with dedicated analytical endpoints designed for direct Pandas/scikit-learn ingestion.
-
-- **Unified SQLite Architecture:** Persistent storage using `airfare_index.db` with dynamic `UNION ALL` queries across archived historical databases for seamless time-series querying.
-
-- **Timezone & Hardware Management:** Automatically aligns timestamps to Indian Standard Time (IST) and explicitly manages browser hardware footprints to prevent permanent ISP/IP bans.
-
-## 🛠️ Technical Stack
-
-- **Language:** Python 3.10+
-
-- **Automation Engines:** Playwright (via Patchright), Selenium (undetected-chromedriver)
-
-- **Database:** SQLite3
-
-- **API Framework:** FastAPI, Uvicorn
-
-- **Data Serialization:** JSON, CSV Export natively supported via API
+---
 
 ## 📦 Installation & Setup
 
 ### Prerequisites
 
-- Python 3.10 or higher
-
+- Python 3.10+
 - Google Chrome installed locally
 
-- pip package manager
+### 1. Local Scraper Environment (Windows / macOS / Linux)
 
-### Setup
-
-1. **Clone the repository:**
-
-```
+```bash
 git clone https://github.com/adi2k05/SIH26.git
 cd SIH26
 
-```
-
-2. **Install dependencies:**
-
-```
-pip install -r requirements.txt
+pip install -r scraper-requirements.txt
 playwright install chromium
 patchright install chromium
 ```
 
-3. **Run the Scraping Pipeline:**
+_(Render uses the lightweight `requirements.txt` containing only `fastapi` and `uvicorn`.)_
 
+### 2. Optional `.env` for Zero-Touch Publishing & Telegram Alerts
+
+Create a `.env` file in the repo root (ignored by Git):
+
+```env
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+GITHUB_PAT=
+AIRFAREX_REPO=adi2k05/AirFareX
+AIRFAREX_WORKFLOW=daily_pipeline.yml
+AIRFAREX_REF=main
+RENDER_STATS_URL=https://airfarex-api.onrender.com/api/stats
+
+# Optional: Cloudflare R2 cold-shard offloading
+R2_BUCKET=airfare-data
+R2_ACCOUNT_ID=
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+R2_COLD_ARCHIVE_OFFLOAD=1
 ```
+
+---
+
+## 🚀 Usage
+
+```bash
+# Run full overnight priority-queue pipeline (3 max browsers, auto-publish)
 python AUTOMATED_PIPELINE.py
 
-```
+# Check live coverage & exact missing slots from a second terminal (read-only, WAL-safe)
+python AUTOMATED_PIPELINE.py --reports --missing
 
-_(You can also run individual scrapers like `python scraper_goibibo.py`)_
+# Fill gaps for specific sources and auto-publish right after
+python AUTOMATED_PIPELINE.py --sources mmt,ct --auto-publish
 
-4. **Launch the Analytics API & Dashboard:**
+# Run only the post-scrape publish chain (WAL flush -> shard -> Git -> Render -> GH Action -> Telegram)
+python AUTOMATED_PIPELINE.py --publish-only
 
-```
+# Verify Telegram bot credentials
+python AUTOMATED_PIPELINE.py --test-telegram
+
+# Launch local API server
 uvicorn api_service:app --reload --host 0.0.0.0 --port 8000
-
 ```
 
-_Navigate to `http://localhost:8000` to view the interactive API dashboard._
+---
 
 ## 📊 API Endpoints
 
-The API is structured to power the SIH dashboard visualizations and ML models:
-
-- **`GET /api/fares/raw`**: Retrieves flat, unaggregated ticket price records with limit/offset pagination. Used for feeding raw data into ML pricing models.
-
-- **`GET /api/fares/compare`**: The Platform Rivalry endpoint. Identifies pricing parity by returning the absolute lowest fare, average price tier, and flight inventory counts strictly grouped by OTA/Airline for a requested route and window.
-
-- **`GET /api/fares/matrix`**: The Advance Booking Curve endpoint. Builds a 2D macroeconomic pricing grid, determining the "price floor" (minimum available fare) and market averages across all routes and advance booking windows over the last 24 hours.
-
-- **`GET /api/fares/export/csv`**: Generates a clean, flat CSV file of the raw indexing data for offline analysis.
+- **`GET /api/fares/raw`**: Paginated, streamed flat fare records (`date=YYYY-MM-DD` or `hours_back=24`, `page`, `size` up to `50000`).
+- **`GET /api/fares/compare`**: Lowest fare, average fare, and inventory count per OTA for a `route` and `window`.
+- **`GET /api/fares/matrix`**: 2D price floor and market average grid across all 20 routes and 5 booking windows.
+- **`GET /health`** / **`HEAD /health`**: Lightweight uptime check for UptimeRobot / `cron-job.org`.
+- **`GET /api/stats`**: Live cached record counts (hot + cold shards) and latest IST date.
