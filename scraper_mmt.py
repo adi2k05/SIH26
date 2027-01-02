@@ -42,14 +42,40 @@ from scraper_utils import (
 SOURCE_NAME = "MakeMyTrip"
 CONSECUTIVE_BLOCK_THRESHOLD = 2
 
-# MMT serves ~20-25 slots per bucket; a 10m wait only recovers 2-3 slots, while 35m+ refills the bucket.
-# Once >=15 slots have been scraped in a run, a single blocked slot triggers an immediate 35m yield.
+# MMT serves ~20-25 slots per bucket; a 10m wait only recovers 2-3 slots, while 30-35m+ refills the bucket.
+# Once >=15 slots have been scraped in a run, a single blocked slot triggers an immediate 35m yield
+# so the browser slot is handed to another scraper while MMT's bucket fully refills.
 MMT_BUCKET_SOFT_THRESHOLD = 15
 MANAGED_BURST_SLOTS = int(os.environ.get("MMT_BURST_LIMIT", "0"))  # 0 = adaptive (run until bucket wall)
 MMT_BACKOFF_SCHEDULE_SECONDS = (35 * 60, 45 * 60, 60 * 60)
 
 CARD_SELECTOR = ".listingCard, .listingCardWrap, div[class*='listingCard']"
 CARRIER_FLIGHT_RE = re.compile(rf"\b({KNOWN_CARRIER_PREFIXES_REGEX})[-\s]?(\d{{2,4}})\b", re.IGNORECASE)
+
+CITY_MAP = {
+    "DEL": ("delhi", "new delhi"),
+    "BOM": ("mumbai",),
+    "BLR": ("bengaluru", "bangalore"),
+    "HYD": ("hyderabad",),
+    "CCU": ("kolkata", "calcutta"),
+    "GOI": ("goa", "dabolim"),
+    "MAA": ("chennai",),
+    "AMD": ("ahmedabad",),
+}
+
+HTTP2_ERROR_MARKERS = (
+    "err_http2_protocol_error",
+    "err_connection_reset",
+    "err_connection_closed",
+    "err_connection_refused",
+    "err_connection_timed_out",
+    "err_empty_response",
+    "err_ssl_protocol_error",
+    "err_timed_out",
+    "this site can't be reached",
+    "this site can\u2019t be reached",
+    "might be temporarily down",
+)
 
 BLOCK_PHRASES = (
     "network problem",
@@ -58,7 +84,16 @@ BLOCK_PHRASES = (
     "service unavailable",
     "temporarily unavailable",
     "access denied",
-)
+    "too many requests",
+) + HTTP2_ERROR_MARKERS
+
+
+class WafBlockException(Exception):
+    """Explicit exception for MakeMyTrip / Akamai blocks (including ERR_HTTP2_PROTOCOL_ERROR)."""
+
+    def __init__(self, message: str, is_http2: bool = False):
+        super().__init__(message)
+        self.is_http2 = is_http2
 
 NO_FLIGHTS_PHRASES = (
     "no flights found",
@@ -184,9 +219,65 @@ def get_body_text(driver) -> str:
             return ""
 
 
-def check_for_block(driver) -> bool:
+def get_block_reason(driver) -> tuple[str | None, bool]:
+    """
+    Detects both MMT in-page WAF blocks AND Chrome interstitial network errors
+    (chrome-error://chromewebdata/, ERR_HTTP2_PROTOCOL_ERROR, This site can't be reached).
+    Returns (reason_str_or_None, is_http2_network_block).
+    """
+    try:
+        cur_url = (driver.current_url or "").lower()
+    except Exception:
+        cur_url = ""
+
     lower = get_body_text(driver).lower()
-    return any(p in lower for p in BLOCK_PHRASES)
+    for marker in HTTP2_ERROR_MARKERS:
+        if marker in lower:
+            return f"Akamai/Chrome network block ({marker.upper()})", True
+
+    if cur_url.startswith("chrome-error://"):
+        return "Akamai/Chrome error page (chrome-error://)", True
+
+    for phrase in BLOCK_PHRASES:
+        if phrase in lower:
+            return f"MMT WAF block ({phrase})", False
+
+    return None, False
+
+
+def check_for_block(driver) -> bool:
+    reason, _ = get_block_reason(driver)
+    return reason is not None
+
+
+def is_http2_or_waf_exception(exc: Exception) -> tuple[bool, bool]:
+    """Returns (is_waf_block, is_http2_hard_block) for any raised exception."""
+    if isinstance(exc, WafBlockException):
+        return True, exc.is_http2
+    msg = str(exc).lower()
+    if any(m in msg for m in HTTP2_ERROR_MARKERS) or "http2" in msg or "net::err_" in msg:
+        return True, True
+    if any(tok in msg for tok in ("network problem", "waf block", "unavailable", "access denied", "chrome-error://")):
+        return True, False
+    return False, False
+
+
+def safe_driver_get(driver, url: str) -> None:
+    """Navigates to url and immediately raises WafBlockException on ERR_HTTP2_PROTOCOL_ERROR."""
+    try:
+        driver.get(url)
+    except Exception as exc:
+        if is_dead_session_error(exc):
+            raise
+        is_waf, is_http2 = is_http2_or_waf_exception(exc)
+        if is_waf:
+            first_line = str(exc).splitlines()[0] if str(exc) else repr(exc)
+            raise WafBlockException(f"Navigation blocked: {first_line}", is_http2=is_http2) from exc
+        raise
+
+    reason, is_http2 = get_block_reason(driver)
+    if reason:
+        raise WafBlockException(reason, is_http2=is_http2)
 
 
 def is_no_flights_page(driver) -> bool:
@@ -210,7 +301,7 @@ def clear_browser_data(driver) -> None:
 
 
 def kill_stale_mmt_chrome(profile_folder_name: str = "mmt_browser_profile") -> None:
-    """Kills ONLY Chrome processes locked onto mmt_browser_profile (Windows, macOS, Linux)."""
+    """Kills ONLY Chrome processes locked onto mmt_browser_profile (Windows + macOS/Linux safe)."""
     try:
         if os.name == "nt":
             ps_cmd = (
@@ -356,11 +447,11 @@ def wait_for_selector_js(driver, css_selector: str, timeout_s: float = 10.0, pol
 
 def perform_ui_warmup(driver, wait, origin: str, dest: str, target_date: datetime) -> None:
     print("Performing UI Warmup (Bypassing Network Block)...", flush=True)
-    driver.get("https://www.makemytrip.com/")
+    safe_driver_get(driver, "https://www.makemytrip.com/")
 
     wait_until_condition(
         None,
-        lambda: bool(
+        lambda: check_for_block(driver) or bool(
             driver.execute_script(
                 "return !!(document.querySelector('label[for=\"fromCity\"]') || "
                 "document.querySelector('span[data-cy=\"closeModal\"], .commonModal__close'));"
@@ -371,8 +462,9 @@ def perform_ui_warmup(driver, wait, origin: str, dest: str, target_date: datetim
     )
     human_settle(None, 250, 450)
 
-    if check_for_block(driver):
-        raise Exception("WAF Block (Network Problem) triggered on homepage warmup.")
+    block_reason, is_http2 = get_block_reason(driver)
+    if block_reason:
+        raise WafBlockException(f"{block_reason} on homepage warmup", is_http2=is_http2)
 
     modal_deadline = time.monotonic() + 3.0
     while time.monotonic() < modal_deadline:
@@ -612,10 +704,12 @@ def parse_mmt_cards(raw_cards: list[dict], origin: str, dest: str, is_one_stop_p
             continue
 
         upper_text = card_text.upper()
-        if not (
-            re.search(rf"\b{re.escape(origin_u)}\b", upper_text)
-            and re.search(rf"\b{re.escape(dest_u)}\b", upper_text)
-        ):
+        lower_text = card_text.lower()
+        orig_cities = CITY_MAP.get(origin_u, ())
+        dest_cities = CITY_MAP.get(dest_u, ())
+        has_origin = bool(re.search(rf"\b{re.escape(origin_u)}\b", upper_text)) or any(c in lower_text for c in orig_cities)
+        has_dest = bool(re.search(rf"\b{re.escape(dest_u)}\b", upper_text)) or any(c in lower_text for c in dest_cities)
+        if not (has_origin and has_dest):
             continue
 
         prices = parse_inr_prices(card_text, min_fare=1500.0, max_fare=75000.0)
@@ -744,7 +838,7 @@ def run_mmt_multi_scraper() -> int:
         return EXIT_OK
 
     print(
-        "Launching MakeMyTrip Pipeline Scraper (Dynamic Waits + Auto-Chrome-Version + 35m Refill Backoff)...",
+        "Launching MakeMyTrip Pipeline Scraper (Dynamic Waits + Auto-Chrome-Version + Cooperative Yield)...",
         flush=True,
     )
     user_data_dir = os.path.join(os.getcwd(), "mmt_browser_profile")
@@ -832,6 +926,7 @@ def run_mmt_multi_scraper() -> int:
                 print(f"\n--- MMT Scraping: {route} | T+{window} Days ({url_date}) ---", flush=True)
 
                 success = False
+                hard_http2_blocked = False
                 for attempt in range(1, 3):
                     try:
                         if not session_warmed_up:
@@ -843,13 +938,16 @@ def run_mmt_multi_scraper() -> int:
                                 f"itinerary={origin}-{dest}-{url_date}&tripType=O&paxType=A-1_C-0_I-0"
                                 f"&intl=false&cabinClass=E&lang=eng"
                             )
-                            driver.get(direct_url)
+                            safe_driver_get(driver, direct_url)
 
-                        render_state = {"val": "TIMEOUT"}
+                        render_state = {"val": "TIMEOUT", "reason": None, "is_http2": False}
 
                         def _check_mmt_ready():
-                            if check_for_block(driver):
+                            b_reason, b_http2 = get_block_reason(driver)
+                            if b_reason:
                                 render_state["val"] = "BLOCKED"
+                                render_state["reason"] = b_reason
+                                render_state["is_http2"] = b_http2
                                 return True
                             if driver.execute_script(f'return document.querySelectorAll("{CARD_SELECTOR}").length > 0;'):
                                 render_state["val"] = "CARDS"
@@ -862,7 +960,10 @@ def run_mmt_multi_scraper() -> int:
                         wait_until_condition(None, _check_mmt_ready, timeout_ms=20000, poll_ms=350)
 
                         if render_state["val"] == "BLOCKED":
-                            raise Exception("WAF Block (Network Problem) triggered on search URL.")
+                            raise WafBlockException(
+                                render_state["reason"] or "WAF Block triggered on search URL",
+                                is_http2=render_state["is_http2"],
+                            )
 
                         if render_state["val"] == "EMPTY":
                             print(f"ℹ️ MMT returned no flights for {route} T+{window}. Logging NULL.", flush=True)
@@ -875,12 +976,25 @@ def run_mmt_multi_scraper() -> int:
                         dismiss_overlays(driver)
 
                         flights = []
-                        for refresh_count in range(1, 5):
-                            print(f"Waiting for flight cards to render (Try {refresh_count}/4)...", flush=True)
+                        max_reloads = 2
+                        for refresh_count in range(1, max_reloads + 1):
+                            print(f"Waiting for flight cards to render (Try {refresh_count}/{max_reloads})...", flush=True)
                             try:
-                                WebDriverWait(driver, 15).until(
-                                    EC.presence_of_element_located((By.CSS_SELECTOR, CARD_SELECTOR))
-                                )
+                                b_reason, b_http2 = get_block_reason(driver)
+                                if b_reason:
+                                    raise WafBlockException(b_reason, is_http2=b_http2)
+
+                                wait_until_condition(None, _check_mmt_ready, timeout_ms=15000, poll_ms=300)
+                                if render_state["val"] == "BLOCKED":
+                                    raise WafBlockException(
+                                        render_state["reason"] or "WAF Block during card wait",
+                                        is_http2=render_state["is_http2"],
+                                    )
+                                if render_state["val"] == "EMPTY":
+                                    break
+                                if render_state["val"] != "CARDS":
+                                    raise TimeoutError("Flight cards did not render within 15s.")
+
                                 human_settle(None, 400, 700)
 
                                 print("🔄 Phase 1: Extracting Non-Stop flights via pills...", flush=True)
@@ -900,20 +1014,38 @@ def run_mmt_multi_scraper() -> int:
                                     break
                                 if is_no_flights_page(driver):
                                     break
+                                b_reason, b_http2 = get_block_reason(driver)
+                                if b_reason:
+                                    raise WafBlockException(b_reason, is_http2=b_http2)
 
-                                print("⚠️ Zero flights parsed on this render. Triggering rapid reload...", flush=True)
-                                driver.refresh()
-                                wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
-                                dismiss_overlays(driver)
+                                if refresh_count < max_reloads:
+                                    print("⚠️ Zero flights parsed on this render. Triggering rapid reload...", flush=True)
+                                    driver.refresh()
+                                    render_state["val"] = "TIMEOUT"
+                                    wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
+                                    if render_state["val"] == "BLOCKED":
+                                        raise WafBlockException(
+                                            render_state["reason"] or "WAF Block after reload",
+                                            is_http2=render_state["is_http2"],
+                                        )
+                                    dismiss_overlays(driver)
+                            except WafBlockException:
+                                raise
                             except Exception as inner_e:
                                 if is_dead_session_error(inner_e):
                                     raise
-                                if check_for_block(driver):
-                                    raise Exception("WAF Block (Network Problem) triggered during reload.")
-                                print("⚠️ Page timeout or extraction failure. Triggering rapid reload...", flush=True)
-                                driver.refresh()
-                                wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
-                                dismiss_overlays(driver)
+                                is_waf, is_http2 = is_http2_or_waf_exception(inner_e)
+                                if is_waf:
+                                    raise WafBlockException(str(inner_e).splitlines()[0], is_http2=is_http2) from inner_e
+                                b_reason, b_http2 = get_block_reason(driver)
+                                if b_reason:
+                                    raise WafBlockException(b_reason, is_http2=b_http2) from inner_e
+                                if refresh_count < max_reloads:
+                                    print("⚠️ Page timeout or extraction failure. Triggering rapid reload...", flush=True)
+                                    driver.refresh()
+                                    render_state["val"] = "TIMEOUT"
+                                    wait_until_condition(None, _check_mmt_ready, timeout_ms=12000, poll_ms=350)
+                                    dismiss_overlays(driver)
 
                         if not flights:
                             if is_no_flights_page(driver):
@@ -923,7 +1055,10 @@ def run_mmt_multi_scraper() -> int:
                                 slots_scraped_this_run += 1
                                 success = True
                                 break
-                            raise Exception("Zero valid flights extracted after 4 rapid reloads.")
+                            b_reason, b_http2 = get_block_reason(driver)
+                            if b_reason:
+                                raise WafBlockException(b_reason, is_http2=b_http2)
+                            raise Exception(f"Zero valid flights extracted after {max_reloads} rapid reloads.")
 
                         dedup: dict[tuple[str, str], dict] = {}
                         for f in flights:
@@ -953,7 +1088,8 @@ def run_mmt_multi_scraper() -> int:
                         break
 
                     except Exception as e:
-                        short_err = str(e).splitlines()[0] if str(e) else repr(e)
+                        err_text = str(e).strip()
+                        short_err = err_text.splitlines()[0] if err_text else type(e).__name__
                         print(f"⚠️ Attempt {attempt} failed: {short_err}", flush=True)
                         session_warmed_up = False
 
@@ -967,14 +1103,38 @@ def run_mmt_multi_scraper() -> int:
                                 driver, wait = launch_mmt_driver(user_data_dir)
                             continue
 
-                        if any(tok in str(e).lower() for tok in ("network problem", "waf block", "unavailable")):
-                            print("🛡️ WAF Firewall Block detected! Engaging CDP purge + retry...", flush=True)
-                            clear_browser_data(driver)
-                            if attempt == 1:
-                                time.sleep(4)
-                                continue
-                            consecutive_waf_blocks += 1
-                            break
+                        is_waf, is_http2 = is_http2_or_waf_exception(e)
+                        if not is_waf and driver is not None:
+                            b_reason, b_http2 = get_block_reason(driver)
+                            if b_reason:
+                                print(f"🛡️ Detected underlying block page: {b_reason}", flush=True)
+                                is_waf, is_http2 = True, b_http2
+
+                        if is_waf:
+                            if is_http2:
+                                print(
+                                    "🛡️ Hard HTTP/2 / Akamai network block detected! Resetting profile + browser...",
+                                    flush=True,
+                                )
+                                force_close_mmt_driver(driver)
+                                driver = None
+                                kill_stale_mmt_chrome(profile_name)
+                                reset_profile_directory(user_data_dir, label="MMT")
+                                if attempt == 1:
+                                    time.sleep(5)
+                                    driver, wait = launch_mmt_driver(user_data_dir)
+                                    continue
+                                hard_http2_blocked = True
+                                consecutive_waf_blocks += 1
+                                break
+                            else:
+                                print("🛡️ WAF Firewall Block detected! Engaging CDP purge + retry...", flush=True)
+                                clear_browser_data(driver)
+                                if attempt == 1:
+                                    time.sleep(4)
+                                    continue
+                                consecutive_waf_blocks += 1
+                                break
 
                         if attempt == 1:
                             time.sleep(4)
@@ -983,14 +1143,17 @@ def run_mmt_multi_scraper() -> int:
                     consecutive_waf_blocks >= 1 and slots_scraped_this_run >= MMT_BUCKET_SOFT_THRESHOLD
                 )
                 if not success and managed and (
-                    bucket_wall_hit or consecutive_waf_blocks >= CONSECUTIVE_BLOCK_THRESHOLD
+                    hard_http2_blocked
+                    or bucket_wall_hit
+                    or consecutive_waf_blocks >= CONSECUTIVE_BLOCK_THRESHOLD
                 ):
                     cd_sec = get_mmt_cooldown_seconds()
-                    reason = (
-                        f"MMT ~20-25 slot bucket exhausted after {slots_scraped_this_run} slots"
-                        if bucket_wall_hit
-                        else f"MMT WAF persisted ({consecutive_waf_blocks} consecutive blocked slots)"
-                    )
+                    if hard_http2_blocked:
+                        reason = f"Akamai HTTP/2 block (ERR_HTTP2_PROTOCOL_ERROR) persisted after profile reset ({slots_scraped_this_run} slots scraped)"
+                    elif bucket_wall_hit:
+                        reason = f"MMT ~20-25 slot bucket exhausted after {slots_scraped_this_run} slots"
+                    else:
+                        reason = f"MMT WAF persisted ({consecutive_waf_blocks} consecutive blocked slots)"
                     print(
                         f"🛑 [MMT] {reason}. Resetting profile and yielding slot for {cd_sec // 60}m backoff...",
                         flush=True,

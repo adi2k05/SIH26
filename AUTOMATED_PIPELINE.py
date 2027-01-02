@@ -1,10 +1,11 @@
-
 from __future__ import annotations
 
 import argparse
 import ctypes
 import gzip
 import json
+import queue
+import signal
 import os
 import shutil
 import sqlite3
@@ -341,23 +342,36 @@ def enable_sqlite_wal(db_path: str = DB_PATH) -> bool:
         return False
 
 
-def finalize_sqlite_for_git(db_path: str = DB_PATH) -> bool:
+def finalize_sqlite_for_git(db_path: str = DB_PATH, verify_integrity: bool = False) -> bool:
     """
     Flushes all WAL sidecar data back into airfare_index.db and reverts to DELETE mode
-    so git push never misses freshly scraped rows.
+    so git push never misses freshly scraped rows and abrupt force-stops roll back
+    any uncommitted in-flight writes safely while preserving all prior committed data.
     """
     if not os.path.exists(db_path):
         return True
-    try:
-        with closing(sqlite3.connect(db_path, timeout=30)) as conn:
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            mode = conn.execute("PRAGMA journal_mode=DELETE;").fetchone()[0]
-            log(f"💾 SQLite WAL checkpointed and reverted to {str(mode).upper()} mode (git push ready).")
-            return str(mode).lower() == "delete"
-    except Exception as e:
-        log(f"⚠️ Could not revert WAL mode (another process may still hold the DB): {e}")
-        return False
+
+    last_err = None
+    for attempt in range(1, 5):
+        try:
+            with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+                conn.execute("PRAGMA busy_timeout = 30000;")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                mode = conn.execute("PRAGMA journal_mode=DELETE;").fetchone()[0]
+                if verify_integrity:
+                    chk = conn.execute("PRAGMA quick_check;").fetchone()[0]
+                    if str(chk).lower() != "ok":
+                        log(f"⚠️ SQLite integrity check returned: {chk}")
+                    else:
+                        log("🛡️ SQLite integrity verified (PRAGMA quick_check = ok) — previous data is 100% intact.")
+                log(f"💾 SQLite WAL checkpointed and reverted to {str(mode).upper()} mode (git push ready).")
+                return str(mode).lower() == "delete"
+        except Exception as e:
+            last_err = e
+            if attempt < 4:
+                time.sleep(1.0)
+    log(f"⚠️ Could not revert WAL mode (another process may still hold the DB): {last_err}")
+    return False
 
 
 def ensure_performance_indexes(db_path: str = DB_PATH) -> None:
@@ -1159,6 +1173,7 @@ def build_telegram_summary(
     duration_min: float,
     publish_notes: list[str],
     cutoff_hit: bool = False,
+    stop_reason: str | None = None,
 ) -> str:
     icon = "✅" if summary["overall_pct"] >= 95.0 else ("⚠️" if summary["overall_pct"] >= 80.0 else "❌")
     lines = [
@@ -1166,7 +1181,9 @@ def build_telegram_summary(
         f"Coverage: <b>{summary['overall_slots_done']}/{summary['overall_slots_total']} ({summary['overall_pct']:.1f}%)</b>",
         f"Valid Fares: <b>{summary['grand_valid_rows']:,}</b> | Runtime: <b>{duration_min:.1f} min</b>",
     ]
-    if cutoff_hit:
+    if stop_reason:
+        lines.append(f"🛑 <i>{stop_reason}</i>")
+    elif cutoff_hit:
         lines.append("⏰ <i>Stopped cleanly at morning cutoff window.</i>")
 
     lines.append("\n<pre>")
@@ -1242,6 +1259,88 @@ def _remove_file_quietly(path: str) -> None:
         pass
 
 
+def _print_live_controls(max_workers: int, skip_git_push: bool, db_only: bool) -> None:
+    mode_label = "DB-ONLY (no shard / no push)" if db_only else ("NO-PUSH (local DB + Telegram)" if skip_git_push else "FULL AUTO-PUBLISH")
+    log("-" * 74)
+    log("🎮 LIVE CONTROLS (type command + Enter anytime | Ctrl+C = graceful stop, 2nd Ctrl+C = force stop):")
+    log("   • stop              : Graceful stop (finishes current slot, commits DB, skips push)")
+    log("   • fstop             : Force stop ASAP (terminates active scrapers; previous DB data stays 100% safe)")
+    log("   • workers <N>       : Change max browsers live (e.g. 'workers 5' up, 'workers 2' safe decrease)")
+    log("   • nopush            : Skip Git push, Render wait & AirFareX dispatch (keeps DB + Telegram)")
+    log("   • dbonly            : Only update local DB + Telegram (skips sharding, Git push & Render)")
+    log("   • push              : Re-enable full auto-publish")
+    log("   • status  |  help   : Show live worker/queue status or reprint this command list")
+    log(f"   Active Settings     : workers={max_workers} | publish={mode_label}")
+    log("-" * 74)
+
+
+def _force_kill_process_tree(proc: subprocess.Popen, label: str = "scraper") -> None:
+    """Terminates a child scraper and its browser process tree cleanly on Windows & macOS/Linux."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            proc.terminate()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                proc.terminate()
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + 2.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.15)
+
+    if proc.poll() is None:
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+        except Exception as e:
+            log(f"⚠️ Force-kill warning for {label} (PID {proc.pid}): {e}")
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
+
+
+def _start_console_command_listener(cmd_queue: "queue.Queue[str]", stop_event: threading.Event) -> None:
+    """
+    Daemon thread reading live commands from stdin without blocking shutdown.
+    Only activates when stdin is an interactive TTY (safe for cron/Task Scheduler).
+    """
+    try:
+        if sys.stdin is None or sys.stdin.closed or not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+
+    def _reader():
+        while not stop_event.is_set():
+            try:
+                line = sys.stdin.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            cmd = line.strip()
+            if cmd:
+                cmd_queue.put(cmd)
+
+    threading.Thread(target=_reader, name="live-cmd-reader", daemon=True).start()
+
+
 def run_priority_scheduler(
     selected_scrapers: list[dict],
     max_workers: int,
@@ -1250,14 +1349,17 @@ def run_priority_scheduler(
     initial_force_rescrape: bool,
     cutoff_dt: datetime | None,
     inline_logs: bool = False,
-) -> bool:
+    initial_skip_git_push: bool = False,
+    initial_db_only: bool = False,
+    cmd_queue: "queue.Queue[str] | None" = None,
+) -> dict:
     """
-    Unified Priority-Queue Scheduler with Cooperative Yielding:
-      - At most `max_workers` browsers run concurrently across ALL selected scrapers.
-      - Higher-priority scrapers claim slots first and cooperatively preempt lower-priority
-        workers once their cooldown expires (strictly between slots, after SQLite commit).
-      - On macOS/Linux (where CREATE_NEW_CONSOLE does not exist), child scraper output is
-        routed directly to logs/YYYY-MM-DD/<alias>.log so the main terminal stays clean.
+    Unified Priority-Queue Scheduler with Cooperative Yielding & Live Console Controls:
+      - At most `current_max_workers` browsers run concurrently across ALL selected scrapers.
+      - Live commands: stop, fstop, workers <N>, nopush, dbonly (justdb), push, status, help.
+      - 1st Ctrl+C = graceful stop; 2nd Ctrl+C = immediate force stop (DB-safe).
+      - On macOS/Linux, children start in their own session (start_new_session=True) so
+        Ctrl+C in the orchestrator triggers graceful between-slot shutdown cleanly.
     """
     os.makedirs(RUNTIME_DIR, exist_ok=True)
     log_dir = os.path.join(LOGS_ROOT_DIR, today_ist)
@@ -1265,6 +1367,12 @@ def run_priority_scheduler(
 
     if os.name != "nt" and not inline_logs:
         log(f"📝 [macOS/Linux] Child scraper logs are routed cleanly to {log_dir}/<source>.log (use --inline-logs to print inline).")
+
+    current_max_workers = max(1, int(max_workers))
+    skip_git_push = bool(initial_skip_git_push)
+    db_only = bool(initial_db_only)
+    if db_only:
+        skip_git_push = True
 
     tasks: dict[str, dict] = {}
     for item in selected_scrapers:
@@ -1301,6 +1409,15 @@ def run_priority_scheduler(
 
     running: dict[str, dict] = {}
     cutoff_hit = False
+    stop_mode: str | None = None      # None | "graceful" | "force"
+    stop_reason: str | None = None
+
+    listener_stop = threading.Event()
+    if cmd_queue is None:
+        cmd_queue = queue.Queue()
+        _start_console_command_listener(cmd_queue, listener_stop)
+
+    _print_live_controls(current_max_workers, skip_git_push, db_only)
 
     def _close_child_log(info: dict) -> None:
         fh = info.get("log_fh")
@@ -1310,6 +1427,141 @@ def run_priority_scheduler(
             except Exception:
                 pass
             info["log_fh"] = None
+
+    def _signal_yield(script: str) -> None:
+        info = running.get(script)
+        if not info or info["yield_sent"]:
+            return
+        try:
+            open(tasks[script]["yield_file"], "w").close()
+            info["yield_sent"] = True
+        except Exception:
+            pass
+
+    def _request_graceful_stop(reason_msg: str) -> None:
+        nonlocal stop_mode, stop_reason
+        if stop_mode is None:
+            stop_mode = "graceful"
+            stop_reason = reason_msg
+            log(
+                f"\n🛑 {reason_msg}\n"
+                "   Signaling active scrapers to finish their current slot & commit safely to SQLite...\n"
+                "   (Tip: type 'fstop' or press Ctrl+C again to force-stop immediately.)"
+            )
+            for sc in list(running.keys()):
+                _signal_yield(sc)
+
+    def _execute_force_stop(reason_msg: str) -> None:
+        nonlocal stop_mode, stop_reason
+        stop_mode = "force"
+        stop_reason = reason_msg
+        log(f"\n⚡ {reason_msg}")
+        log("   Terminating active scrapers immediately (previous days & committed rows stay 100% safe)...")
+        for sc in list(running.keys()):
+            info = running.pop(sc)
+            _force_kill_process_tree(info["proc"], label=tasks[sc]["meta"]["source"])
+            _close_child_log(info)
+            _remove_file_quietly(tasks[sc]["yield_file"])
+            _remove_file_quietly(tasks[sc]["status_file"])
+
+    def _print_live_status() -> None:
+        mode_lbl = "DB-ONLY" if db_only else ("NO-PUSH" if skip_git_push else "FULL AUTO-PUBLISH")
+        done_cnt = sum(1 for t in tasks.values() if t["state"] == "DONE")
+        ready_cnt = sum(1 for t in tasks.values() if t["state"] == "READY")
+        cd_items = [(t["meta"]["source"], max(0, int(t["ready_at"] - time.monotonic()))) for t in tasks.values() if t["state"] == "COOLDOWN"]
+        active_names = [
+            f"{tasks[s]['meta']['source']}(P{tasks[s]['meta']['priority']}{', yielding' if info['yield_sent'] else ''})"
+            for s, info in running.items()
+        ]
+        log("-" * 74)
+        log(
+            f"📌 LIVE STATUS | Workers: {len(running)}/{current_max_workers} | "
+            f"Done: {done_cnt}/{len(tasks)} | Ready: {ready_cnt} | Cooldown: {len(cd_items)} | Publish: {mode_lbl}"
+        )
+        log(f"   Running  : {', '.join(active_names) if active_names else 'None'}")
+        if cd_items:
+            cd_str = ", ".join(f"{name} ({sec // 60}m{sec % 60:02d}s)" for name, sec in sorted(cd_items, key=lambda x: x[1]))
+            log(f"   Cooldown : {cd_str}")
+        if stop_mode:
+            log(f"   Stopping : {stop_mode.upper()} ({stop_reason})")
+        log("-" * 74)
+
+    def _process_live_commands() -> None:
+        nonlocal current_max_workers, skip_git_push, db_only
+        while True:
+            try:
+                raw_cmd = cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            cmd_norm = " ".join(raw_cmd.strip().lower().split())
+            if not cmd_norm:
+                continue
+
+            if cmd_norm in ("stop", "quit", "exit"):
+                _request_graceful_stop("Graceful stop requested via console ('stop').")
+                continue
+
+            if cmd_norm in ("fstop", "force stop", "forcestop", "kill"):
+                _execute_force_stop("Force stop requested via console ('fstop').")
+                return
+
+            if cmd_norm in ("nopush", "no push", "no-push"):
+                skip_git_push = True
+                log("🚫 [Live Control] Auto-push DISABLED for this run (will still finalize DB + send Telegram).")
+                continue
+
+            if cmd_norm in ("dbonly", "db only", "db-only", "justdb", "just db", "local"):
+                db_only = True
+                skip_git_push = True
+                log("💾 [Live Control] DB-ONLY mode enabled (skips sharding, Git push, Render & AirFareX; keeps local DB + Telegram).")
+                continue
+
+            if cmd_norm in ("push", "enable push", "autopush"):
+                db_only = False
+                skip_git_push = False
+                log("🚀 [Live Control] Full auto-publish RE-ENABLED for this run.")
+                continue
+
+            if cmd_norm in ("status", "s"):
+                _print_live_status()
+                continue
+
+            if cmd_norm in ("help", "h", "?"):
+                _print_live_controls(current_max_workers, skip_git_push, db_only)
+                continue
+
+            parts = cmd_norm.split()
+            if parts[0] in ("worker", "workers", "w") and len(parts) == 2 and parts[1].isdigit():
+                new_val = int(parts[1])
+                if new_val < 1:
+                    log("⚠️ [Live Control] Workers must be >= 1. Use 'stop' to stop the pipeline.")
+                    continue
+                old_val = current_max_workers
+                current_max_workers = new_val
+                if new_val > old_val:
+                    log(f"⬆️  [Live Control] Increased max workers: {old_val} -> {new_val} (launching queued scrapers if ready).")
+                elif new_val < old_val:
+                    active_not_yielding = [s for s, info in running.items() if not info["yield_sent"]]
+                    excess = len(active_not_yielding) - new_val
+                    log(f"⬇️  [Live Control] Reduced max workers: {old_val} -> {new_val}.")
+                    if excess > 0:
+                        victims = sorted(
+                            active_not_yielding,
+                            key=lambda s: (tasks[s]["meta"]["priority"], running[s]["started_at"]),
+                            reverse=True,
+                        )[:excess]
+                        for v in victims:
+                            _signal_yield(v)
+                            log(
+                                f"   🤝 Signaling {tasks[v]['meta']['source']} (P{tasks[v]['meta']['priority']}) "
+                                "to yield safely after its current slot."
+                            )
+                else:
+                    log(f"ℹ️  [Live Control] Max workers is already {new_val}.")
+                continue
+
+            log(f"❓ Unknown command '{raw_cmd}'. Type 'help' to see live commands.")
 
     def _launch_task(script: str) -> None:
         t = tasks[script]
@@ -1337,18 +1589,17 @@ def run_priority_scheduler(
         popen_kwargs: dict = {"env": env}
 
         if os.name == "nt":
-            # Windows: separate console window + scraper tees stdout/stderr into PIPELINE_LOG_FILE
             env["PIPELINE_LOG_FILE"] = t["log_file"]
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
         elif inline_logs:
-            # macOS/Linux debug mode: print inline AND tee into PIPELINE_LOG_FILE
             env["PIPELINE_LOG_FILE"] = t["log_file"]
+            popen_kwargs["start_new_session"] = True
         else:
-            # macOS/Linux default: redirect child directly to log file (no scrambled terminal, no duplicate lines)
             env.pop("PIPELINE_LOG_FILE", None)
             log_fh = open(t["log_file"], "a", encoding="utf-8", buffering=1)
             popen_kwargs["stdout"] = log_fh
             popen_kwargs["stderr"] = subprocess.STDOUT
+            popen_kwargs["start_new_session"] = True
 
         try:
             proc = subprocess.Popen([sys.executable, script], **popen_kwargs)
@@ -1372,7 +1623,7 @@ def run_priority_scheduler(
             "log_fh": log_fh,
         }
         log(
-            f"🚀 [Slot {len(running)}/{max_workers}] Launched {meta['source']} "
+            f"🚀 [Slot {len(running)}/{current_max_workers}] Launched {meta['source']} "
             f"(P{meta['priority']} | {t['missing_before']} missing | run {t['runs'] + 1}/{t['max_runs']})"
         )
 
@@ -1447,118 +1698,119 @@ def run_priority_scheduler(
 
     try:
         while True:
-            now_mono = time.monotonic()
-            now_ist = datetime.now(IST)
-
-            # 1. Harvest finished worker processes
-            for script in list(running.keys()):
-                rc = running[script]["proc"].poll()
-                if rc is not None:
-                    info = running.pop(script)
-                    _close_child_log(info)
-                    _handle_finished(script, rc)
-
-            # 2. Check morning cutoff (request graceful yield from active workers)
-            if cutoff_dt is not None and now_ist >= cutoff_dt:
-                if not cutoff_hit:
-                    cutoff_hit = True
-                    log(
-                        f"\n⏰ Morning cutoff reached ({cutoff_dt.strftime('%H:%M IST')}). "
-                        f"Requesting graceful between-slot yield from active scrapers..."
-                    )
-                    for script, info in running.items():
-                        if not info["yield_sent"]:
-                            open(tasks[script]["yield_file"], "w").close()
-                            info["yield_sent"] = True
-                if not running:
-                    break
-                time.sleep(2.0)
-                continue
-
-            # 3. Promote expired COOLDOWN tasks back to READY
-            for script, t in tasks.items():
-                if t["state"] == "COOLDOWN" and now_mono >= t["ready_at"]:
-                    if len(get_missing_slots(script, today_ist)) == 0:
-                        t["state"] = "DONE"
-                    else:
-                        t["state"] = "READY"
-                        log(f"🔔 [READY] {t['meta']['source']} cooldown complete — re-entering priority queue.")
-
-            # 4. Build sorted READY queue: (priority ASC, missing_slots DESC, runs ASC)
-            ready_scripts = [s for s, t in tasks.items() if t["state"] == "READY"]
-            ready_scripts.sort(
-                key=lambda s: (
-                    tasks[s]["meta"]["priority"],
-                    -len(get_missing_slots(s, today_ist)),
-                    tasks[s]["runs"],
-                )
-            )
-
-            # 5. Fill available browser slots
-            while len(running) < max_workers and ready_scripts:
-                next_script = ready_scripts.pop(0)
-                _launch_task(next_script)
-
-            # 6. Cooperative Preemption
-            if ready_scripts and len(running) >= max_workers:
-                top_waiting_prio = tasks[ready_scripts[0]]["meta"]["priority"]
-                preemptable = [
-                    s
-                    for s, info in running.items()
-                    if tasks[s]["meta"]["priority"] > top_waiting_prio and not info["yield_sent"]
-                ]
-                if preemptable:
-                    victim = max(
-                        preemptable,
-                        key=lambda s: (tasks[s]["meta"]["priority"], running[s]["started_at"]),
-                    )
-                    open(tasks[victim]["yield_file"], "w").close()
-                    running[victim]["yield_sent"] = True
-                    log(
-                        f"🤝 [PREEMPT] {tasks[ready_scripts[0]]['meta']['source']} (P{top_waiting_prio}) is ready! "
-                        f"Signaling {tasks[victim]['meta']['source']} (P{tasks[victim]['meta']['priority']}) to yield after current slot."
-                    )
-
-            # 7. Check termination
-            remaining_active = [
-                s for s, t in tasks.items() if t["state"] in ("READY", "RUNNING", "COOLDOWN")
-            ]
-            if not remaining_active and not running:
-                break
-
-            if not running and not ready_scripts:
-                next_wake = min(t["ready_at"] for t in tasks.values() if t["state"] == "COOLDOWN")
-                wait_s = max(1.0, next_wake - time.monotonic())
-                if cutoff_dt is not None:
-                    secs_to_cutoff = max(0.0, (cutoff_dt - datetime.now(IST)).total_seconds())
-                    if wait_s > secs_to_cutoff:
-                        wait_s = min(wait_s, secs_to_cutoff + 1.0)
-                time.sleep(min(wait_s, 15.0))
-            else:
-                time.sleep(2.0)
-
-    except KeyboardInterrupt:
-        log("\n🛑 Ctrl+C received! Signaling active scrapers to stop and flushing SQLite...")
-        for script, info in running.items():
             try:
-                open(tasks[script]["yield_file"], "w").close()
-            except Exception:
-                pass
-        end_wait = time.monotonic() + 8.0
-        while running and time.monotonic() < end_wait:
-            for script in list(running.keys()):
-                if running[script]["proc"].poll() is not None:
-                    _close_child_log(running.pop(script))
-            time.sleep(0.5)
-        raise
+                now_mono = time.monotonic()
+                now_ist = datetime.now(IST)
+
+                # 0. Process any typed live console commands immediately
+                _process_live_commands()
+                if stop_mode == "force":
+                    break
+
+                # 1. Harvest finished worker processes
+                for script in list(running.keys()):
+                    rc = running[script]["proc"].poll()
+                    if rc is not None:
+                        info = running.pop(script)
+                        _close_child_log(info)
+                        _handle_finished(script, rc)
+
+                # 2a. Manual graceful stop: wait for signaled scrapers to exit cleanly
+                if stop_mode == "graceful":
+                    if not running:
+                        break
+                    time.sleep(0.5)
+                    continue
+
+                # 2b. Check morning cutoff (request graceful yield from active workers)
+                if cutoff_dt is not None and now_ist >= cutoff_dt:
+                    if not cutoff_hit:
+                        cutoff_hit = True
+                        log(
+                            f"\n⏰ Morning cutoff reached ({cutoff_dt.strftime('%H:%M IST')}). "
+                            f"Requesting graceful between-slot yield from active scrapers..."
+                        )
+                        for script in list(running.keys()):
+                            _signal_yield(script)
+                    if not running:
+                        break
+                    time.sleep(1.0)
+                    continue
+
+                # 3. Promote expired COOLDOWN tasks back to READY
+                for script, t in tasks.items():
+                    if t["state"] == "COOLDOWN" and now_mono >= t["ready_at"]:
+                        if len(get_missing_slots(script, today_ist)) == 0:
+                            t["state"] = "DONE"
+                        else:
+                            t["state"] = "READY"
+                            log(f"🔔 [READY] {t['meta']['source']} cooldown complete — re-entering priority queue.")
+
+                # 4. Build sorted READY queue: (priority ASC, missing_slots DESC, runs ASC)
+                ready_scripts = [s for s, t in tasks.items() if t["state"] == "READY"]
+                ready_scripts.sort(
+                    key=lambda s: (
+                        tasks[s]["meta"]["priority"],
+                        -len(get_missing_slots(s, today_ist)),
+                        tasks[s]["runs"],
+                    )
+                )
+
+                # 5. Fill available browser slots
+                while len(running) < current_max_workers and ready_scripts:
+                    next_script = ready_scripts.pop(0)
+                    _launch_task(next_script)
+
+                # 6. Cooperative Preemption
+                if ready_scripts and len(running) >= current_max_workers:
+                    top_waiting_prio = tasks[ready_scripts[0]]["meta"]["priority"]
+                    preemptable = [
+                        s
+                        for s, info in running.items()
+                        if tasks[s]["meta"]["priority"] > top_waiting_prio and not info["yield_sent"]
+                    ]
+                    if preemptable:
+                        victim = max(
+                            preemptable,
+                            key=lambda s: (tasks[s]["meta"]["priority"], running[s]["started_at"]),
+                        )
+                        _signal_yield(victim)
+                        log(
+                            f"🤝 [PREEMPT] {tasks[ready_scripts[0]]['meta']['source']} (P{top_waiting_prio}) is ready! "
+                            f"Signaling {tasks[victim]['meta']['source']} (P{tasks[victim]['meta']['priority']}) to yield after current slot."
+                        )
+
+                # 7. Check termination
+                remaining_active = [
+                    s for s, t in tasks.items() if t["state"] in ("READY", "RUNNING", "COOLDOWN")
+                ]
+                if not remaining_active and not running:
+                    break
+
+                time.sleep(0.5 if not cmd_queue.empty() else 1.0)
+
+            except KeyboardInterrupt:
+                if stop_mode is None:
+                    _request_graceful_stop("Ctrl+C received — initiating graceful stop.")
+                else:
+                    _execute_force_stop("Second Ctrl+C received — escalating to immediate force stop (fstop).")
+                    break
     finally:
+        listener_stop.set()
         for script in list(running.keys()):
             _close_child_log(running[script])
         for t in tasks.values():
             _remove_file_quietly(t["yield_file"])
             _remove_file_quietly(t["status_file"])
 
-    return cutoff_hit
+    return {
+        "cutoff_hit": cutoff_hit,
+        "stop_mode": stop_mode,
+        "stop_reason": stop_reason,
+        "skip_git_push": skip_git_push or (stop_mode is not None),
+        "db_only": db_only or (stop_mode is not None),
+        "final_workers": current_max_workers,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1569,12 +1821,18 @@ def run_publish_pipeline(
     summary: dict,
     min_coverage_pct: float,
     skip_git_push: bool = False,
+    db_only: bool = False,
+    verify_db_integrity: bool = False,
 ) -> list[str]:
     notes: list[str] = []
 
-    wal_ok = finalize_sqlite_for_git(DB_PATH)
+    wal_ok = finalize_sqlite_for_git(DB_PATH, verify_integrity=verify_db_integrity)
     notes.append("SQLite WAL flushed -> DELETE" if wal_ok else "SQLite WAL revert warning")
     ensure_performance_indexes(DB_PATH)
+
+    if db_only:
+        notes.append("DB-only mode: skipped auto-sharding, Git push, Render wait & AirFareX dispatch")
+        return notes
 
     if summary["overall_pct"] < min_coverage_pct:
         msg = (
@@ -1597,7 +1855,7 @@ def run_publish_pipeline(
         return notes
 
     if skip_git_push:
-        notes.append("Git push skipped (--no-auto-publish)")
+        notes.append("Git push, Render wait & AirFareX dispatch skipped (no-push mode)")
         return notes
 
     pushed, git_msg = safe_git_commit_and_push(today_ist, summary, allow_manifest=manifest_updated)
@@ -1659,9 +1917,16 @@ def run_pipeline() -> None:
         help="On macOS/Linux, print child scraper logs inline in the main terminal instead of routing only to logs/",
     )
     parser.add_argument(
-        "--no-auto-publish",
+        "--no-auto-publish", "--no-push",
+        dest="no_auto_publish",
         action="store_true",
-        help="Scrape + WAL flush + B-Tree index only; skip Git push, Render poll, and GitHub Actions dispatch",
+        help="Scrape + WAL flush + B-Tree index + Telegram only; skip Git push, Render poll, and GitHub Actions dispatch",
+    )
+    parser.add_argument(
+        "--db-only", "--just-db",
+        dest="db_only",
+        action="store_true",
+        help="Update local SQLite DB + Telegram only (skips auto-sharding, Git push, Render poll & GitHub Actions)",
     )
     parser.add_argument(
         "--auto-publish",
@@ -1715,14 +1980,15 @@ def run_pipeline() -> None:
     today_ist = args.date or datetime.now(IST).strftime("%Y-%m-%d")
 
     if args.publish_only:
-        summary = print_daily_report(today_ist, selected_scrapers=selected_scrapers, show_missing=True)
+        full_summary = print_daily_report(today_ist, selected_scrapers=None, show_missing=True)
         notes = run_publish_pipeline(
             today_ist=today_ist,
-            summary=summary,
+            summary=full_summary,
             min_coverage_pct=args.min_coverage,
-            skip_git_push=args.no_auto_publish,
+            skip_git_push=args.no_auto_publish or args.db_only,
+            db_only=args.db_only,
         )
-        tg_ok, tg_msg = send_telegram_message(build_telegram_summary(summary, 0.0, notes))
+        tg_ok, tg_msg = send_telegram_message(build_telegram_summary(full_summary, 0.0, notes))
         log(f"{'📲' if tg_ok else 'ℹ️'} {tg_msg}")
         return
 
@@ -1751,6 +2017,7 @@ def run_pipeline() -> None:
 
     mode = "fresh"
     force_rescrape = False
+    finalized_in_publish = False
 
     try:
         if today_count > 0:
@@ -1798,7 +2065,11 @@ def run_pipeline() -> None:
         set_system_keep_awake(True)
         enable_sqlite_wal(DB_PATH)
 
-        cutoff_hit = run_priority_scheduler(
+        initial_skip_push = args.no_auto_publish or args.db_only or (bool(args.sources) and not args.auto_publish)
+        if args.sources and not args.no_auto_publish and not args.db_only and not args.auto_publish:
+            log("ℹ️ Auto-push starts OFF for --sources subset (type 'push' live or pass --auto-publish to enable).")
+
+        sched_result = run_priority_scheduler(
             selected_scrapers=selected_scrapers,
             max_workers=max_workers,
             today_ist=today_ist,
@@ -1806,36 +2077,59 @@ def run_pipeline() -> None:
             initial_force_rescrape=force_rescrape,
             cutoff_dt=cutoff_dt,
             inline_logs=args.inline_logs,
+            initial_skip_git_push=initial_skip_push,
+            initial_db_only=args.db_only,
         )
 
         duration_min = (time.monotonic() - start_mono) / 60.0
         summary = print_daily_report(today_ist, selected_scrapers=selected_scrapers, show_missing=True)
 
-        skip_push = args.no_auto_publish or (bool(args.sources) and not args.auto_publish)
-        if args.sources and not args.no_auto_publish and not args.auto_publish:
-            log("ℹ️ Skipping auto-push because --sources subset was selected (pass --auto-publish or run --publish-only when ready).")
+        skip_push = sched_result["skip_git_push"]
+        db_only = sched_result["db_only"]
+        cutoff_hit = sched_result["cutoff_hit"]
+        stop_mode = sched_result["stop_mode"]
+        stop_reason = sched_result["stop_reason"]
+
+        publish_summary = (
+            compute_coverage_summary(today_ist, selected_scrapers=None)
+            if (args.sources and not skip_push)
+            else summary
+        )
 
         publish_notes = run_publish_pipeline(
             today_ist=today_ist,
-            summary=summary,
+            summary=publish_summary,
             min_coverage_pct=args.min_coverage,
             skip_git_push=skip_push,
+            db_only=db_only,
+            verify_db_integrity=(stop_mode == "force"),
         )
+        finalized_in_publish = True
 
         tg_ok, tg_msg = send_telegram_message(
-            build_telegram_summary(summary, duration_min, publish_notes, cutoff_hit=cutoff_hit)
+            build_telegram_summary(
+                publish_summary,
+                duration_min,
+                publish_notes,
+                cutoff_hit=cutoff_hit,
+                stop_reason=stop_reason,
+            )
         )
         log(f"{'📲' if tg_ok else 'ℹ️'} {tg_msg}")
 
         log("=" * 74)
+        status_word = "Stopped Cleanly" if stop_mode else "Finished"
         log(
-            f"🎉 Pipeline Finished in {duration_min:.1f}m | "
+            f"🎉 Pipeline {status_word} in {duration_min:.1f}m | "
             f"{summary['overall_slots_done']}/{summary['overall_slots_total']} slots ({summary['overall_pct']:.1f}%)"
         )
         log("=" * 74)
 
+    except KeyboardInterrupt:
+        log("\n🛑 Pipeline interrupted by user. Cleaning up DB and lockfile...")
     finally:
-        finalize_sqlite_for_git(DB_PATH)
+        if not finalized_in_publish:
+            finalize_sqlite_for_git(DB_PATH)
         set_system_keep_awake(False)
         lock.release()
 
